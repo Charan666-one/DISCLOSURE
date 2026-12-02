@@ -1,0 +1,682 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND = ROOT / "frontend"
+DEFAULT_DB = ROOT / "data" / "goals.db"
+STATUSES = ("not_started", "in_progress", "blocked", "completed", "paused", "cancelled")
+DEPENDENCY_KINDS = ("depends_on", "blocks", "related")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def db_path() -> Path:
+    return Path(os.environ.get("GOAL_TRACKER_DB", str(DEFAULT_DB))).expanduser()
+
+
+def connect() -> sqlite3.Connection:
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=10, factory=ClosingConnection)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    return connection
+
+
+def initialize_database() -> None:
+    with connect() as connection:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS nodes (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL CHECK(length(trim(title)) > 0),
+                description TEXT NOT NULL DEFAULT '',
+                node_type TEXT NOT NULL DEFAULT 'goal',
+                parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'not_started'
+                    CHECK(status IN ('not_started','in_progress','blocked','completed','paused','cancelled')),
+                progress_override REAL
+                    CHECK(progress_override IS NULL OR (progress_override >= 0 AND progress_override <= 100)),
+                priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
+                start_date TEXT,
+                due_date TEXT,
+                tags TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                attachments TEXT NOT NULL DEFAULT '[]',
+                metadata TEXT NOT NULL DEFAULT '{}',
+                canvas_x REAL,
+                canvas_y REAL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_nodes_parent_position ON nodes(parent_id, position);
+            CREATE TABLE IF NOT EXISTS dependencies (
+                source_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('depends_on','blocks','related')),
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(source_id, target_id, kind),
+                CHECK(source_id <> target_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_dependencies_target ON dependencies(target_id, kind);
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+                node_title TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                from_value TEXT,
+                to_value TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_node_created ON events(node_id, created_at DESC);
+            """
+        )
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
+        }
+        for column in ("canvas_x", "canvas_y"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE nodes ADD COLUMN {column} REAL")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    yield
+
+
+app = FastAPI(title="DISCLOSURE — Personal Goal Tracker", version="0.1.0", lifespan=lifespan)
+
+
+class NodeCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = ""
+    node_type: str = Field(default="goal", min_length=1, max_length=80)
+    parent_id: str | None = None
+    position: int | None = None
+    status: Literal[
+        "not_started", "in_progress", "blocked", "completed", "paused", "cancelled"
+    ] = "not_started"
+    progress_override: float | None = Field(default=None, ge=0, le=100)
+    priority: int = Field(default=3, ge=1, le=5)
+    start_date: str | None = None
+    due_date: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    canvas_x: float | None = Field(default=None, ge=0, le=100000)
+    canvas_y: float | None = Field(default=None, ge=0, le=100000)
+
+    @model_validator(mode="after")
+    def title_not_blank(self):
+        if not self.title.strip():
+            raise ValueError("title cannot be blank")
+        return self
+
+
+class NodeUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    description: str | None = None
+    node_type: str | None = Field(default=None, min_length=1, max_length=80)
+    parent_id: str | None = None
+    position: int | None = None
+    status: Literal[
+        "not_started", "in_progress", "blocked", "completed", "paused", "cancelled"
+    ] | None = None
+    progress_override: float | None = Field(default=None, ge=0, le=100)
+    priority: int | None = Field(default=None, ge=1, le=5)
+    start_date: str | None = None
+    due_date: str | None = None
+    tags: list[str] | None = None
+    notes: str | None = None
+    attachments: list[dict[str, Any]] | None = None
+    metadata: dict[str, Any] | None = None
+    canvas_x: float | None = Field(default=None, ge=0, le=100000)
+    canvas_y: float | None = Field(default=None, ge=0, le=100000)
+
+    @model_validator(mode="after")
+    def title_not_blank(self):
+        if self.title is not None and not self.title.strip():
+            raise ValueError("title cannot be blank")
+        for field in (
+            "title",
+            "description",
+            "node_type",
+            "position",
+            "status",
+            "priority",
+            "tags",
+            "notes",
+            "attachments",
+            "metadata",
+        ):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
+
+
+class DependencyCreate(BaseModel):
+    target_id: str
+    kind: Literal["depends_on", "blocks", "related"] = "depends_on"
+
+
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
+def encode(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def record_event(
+    connection: sqlite3.Connection,
+    node_id: str | None,
+    node_title: str,
+    event_type: str,
+    from_value: Any = None,
+    to_value: Any = None,
+    note: str = "",
+) -> None:
+    connection.execute(
+        """INSERT INTO events
+           (id,node_id,node_title,event_type,from_value,to_value,note,created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            str(uuid.uuid4()),
+            node_id,
+            node_title,
+            event_type,
+            None if from_value is None else encode(from_value),
+            None if to_value is None else encode(to_value),
+            note,
+            utc_now(),
+        ),
+    )
+
+
+def get_node(connection: sqlite3.Connection, node_id: str) -> sqlite3.Row:
+    row = connection.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Node not found")
+    return row
+
+
+def json_value(value: str) -> Any:
+    return json.loads(value)
+
+
+def effective_progress(
+    connection: sqlite3.Connection,
+    node: sqlite3.Row,
+    aggregation: str,
+    memo: dict[str, float] | None = None,
+) -> float:
+    if memo is None:
+        memo = {}
+    if node["id"] in memo:
+        return memo[node["id"]]
+    if node["progress_override"] is not None:
+        memo[node["id"]] = node["progress_override"]
+        return node["progress_override"]
+
+    children = connection.execute(
+        "SELECT * FROM nodes WHERE parent_id = ? ORDER BY position, created_at, id",
+        (node["id"],),
+    ).fetchall()
+    if not children:
+        memo[node["id"]] = 0.0
+        return 0.0
+
+    values = [effective_progress(connection, child, aggregation, memo) for child in children]
+    if aggregation == "weighted":
+        weights = [child["priority"] for child in children]
+        result = sum(value * weight for value, weight in zip(values, weights)) / sum(weights)
+    else:
+        result = sum(values) / len(values)
+    memo[node["id"]] = round(result, 2)
+    return memo[node["id"]]
+
+
+def serialize_node(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    aggregation: str,
+    memo: dict[str, float],
+    include_children: bool = True,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": row["id"],
+        "title": row["title"],
+        "description": row["description"],
+        "node_type": row["node_type"],
+        "parent_id": row["parent_id"],
+        "position": row["position"],
+        "status": row["status"],
+        "progress_override": row["progress_override"],
+        "progress": effective_progress(connection, row, aggregation, memo),
+        "priority": row["priority"],
+        "start_date": row["start_date"],
+        "due_date": row["due_date"],
+        "tags": json_value(row["tags"]),
+        "notes": row["notes"],
+        "attachments": json_value(row["attachments"]),
+        "metadata": json_value(row["metadata"]),
+        "canvas_x": row["canvas_x"],
+        "canvas_y": row["canvas_y"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "dependency_count": connection.execute(
+            "SELECT COUNT(*) FROM dependencies WHERE source_id = ? OR target_id = ?",
+            (row["id"], row["id"]),
+        ).fetchone()[0],
+    }
+    if include_children:
+        children = connection.execute(
+            "SELECT * FROM nodes WHERE parent_id = ? ORDER BY position, created_at, id",
+            (row["id"],),
+        ).fetchall()
+        result["children"] = [
+            serialize_node(connection, child, aggregation, memo) for child in children
+        ]
+    return result
+
+
+def is_descendant(connection: sqlite3.Connection, candidate_id: str, node_id: str) -> bool:
+    current_id: str | None = candidate_id
+    while current_id is not None:
+        if current_id == node_id:
+            return True
+        row = connection.execute(
+            "SELECT parent_id FROM nodes WHERE id = ?", (current_id,)
+        ).fetchone()
+        current_id = None if row is None else row["parent_id"]
+    return False
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/nodes")
+def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> list[dict[str, Any]]:
+    with connect() as connection:
+        roots = connection.execute(
+            "SELECT * FROM nodes WHERE parent_id IS NULL ORDER BY position, created_at, id"
+        ).fetchall()
+        memo: dict[str, float] = {}
+        return [serialize_node(connection, row, aggregation, memo) for row in roots]
+
+
+@app.post("/api/nodes", status_code=201)
+def create_node(payload: NodeCreate) -> dict[str, Any]:
+    node_id = str(uuid.uuid4())
+    now = utc_now()
+    with connect() as connection:
+        if payload.parent_id is not None:
+            get_node(connection, payload.parent_id)
+        position = payload.position
+        if position is None:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM nodes WHERE parent_id IS ?",
+                (payload.parent_id,),
+            ).fetchone()
+            position = row["next_position"]
+        connection.execute(
+            """INSERT INTO nodes
+               (id,title,description,node_type,parent_id,position,status,progress_override,
+                priority,start_date,due_date,tags,notes,attachments,metadata,canvas_x,canvas_y,
+                created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                node_id,
+                payload.title.strip(),
+                payload.description,
+                payload.node_type,
+                payload.parent_id,
+                position,
+                payload.status,
+                payload.progress_override,
+                payload.priority,
+                payload.start_date,
+                payload.due_date,
+                encode(payload.tags),
+                payload.notes,
+                encode(payload.attachments),
+                encode(payload.metadata),
+                payload.canvas_x,
+                payload.canvas_y,
+                now,
+                now,
+            ),
+        )
+        record_event(
+            connection,
+            node_id,
+            payload.title.strip(),
+            "node.created",
+            to_value={
+                "title": payload.title.strip(),
+                "description": payload.description,
+                "node_type": payload.node_type,
+                "parent_id": payload.parent_id,
+            },
+        )
+        row = get_node(connection, node_id)
+        return serialize_node(connection, row, "equal", {})
+
+
+@app.get("/api/nodes/{node_id}")
+def read_node(node_id: str, aggregation: Literal["equal", "weighted"] = "equal") -> dict[str, Any]:
+    with connect() as connection:
+        row = get_node(connection, node_id)
+        result = serialize_node(connection, row, aggregation, {}, include_children=False)
+        result["dependencies"] = [
+            dict(item)
+            for item in connection.execute(
+                """SELECT source_id, target_id, kind, created_at FROM dependencies
+                   WHERE source_id = ? OR target_id = ? ORDER BY created_at""",
+                (node_id, node_id),
+            ).fetchall()
+        ]
+        return result
+
+
+@app.patch("/api/nodes/{node_id}")
+def update_node(node_id: str, payload: NodeUpdate) -> dict[str, Any]:
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=400, detail="No fields provided")
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = get_node(connection, node_id)
+        if "parent_id" in changes:
+            parent_id = changes["parent_id"]
+            if parent_id is not None:
+                get_node(connection, parent_id)
+                if is_descendant(connection, parent_id, node_id):
+                    raise HTTPException(status_code=409, detail="A node cannot be moved under itself or its descendants")
+            if changes["parent_id"] != current["parent_id"] and "position" not in changes:
+                next_position = connection.execute(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id IS ?",
+                    (changes["parent_id"],),
+                ).fetchone()[0]
+                changes["position"] = next_position
+        if "title" in changes:
+            changes["title"] = changes["title"].strip()
+        for field in ("tags", "attachments", "metadata"):
+            if field in changes:
+                changes[field] = encode(changes[field])
+        tracked = {
+            "status": "status.changed",
+            "progress_override": "progress.updated",
+            "due_date": "deadline.changed",
+        }
+        for field, event_type in tracked.items():
+            if field in changes and changes[field] != current[field]:
+                record_event(
+                    connection,
+                    node_id,
+                    current["title"],
+                    event_type,
+                    from_value=current[field],
+                    to_value=changes[field],
+                )
+        canvas_fields = {"canvas_x", "canvas_y"} & changes.keys()
+        if canvas_fields and any(changes[field] != current[field] for field in canvas_fields):
+            record_event(
+                connection,
+                node_id,
+                current["title"],
+                "map.position.changed",
+                from_value={"x": current["canvas_x"], "y": current["canvas_y"]},
+                to_value={
+                    "x": changes.get("canvas_x", current["canvas_x"]),
+                    "y": changes.get("canvas_y", current["canvas_y"]),
+                },
+            )
+        if "parent_id" in changes and changes["parent_id"] != current["parent_id"]:
+            record_event(
+                connection,
+                node_id,
+                current["title"],
+                "node.moved",
+                from_value=current["parent_id"],
+                to_value=changes["parent_id"],
+            )
+        if "position" in changes and changes["position"] != current["position"]:
+            record_event(
+                connection,
+                node_id,
+                current["title"],
+                "node.reordered",
+                from_value=current["position"],
+                to_value=changes["position"],
+            )
+        untracked = [
+            field
+            for field in changes
+            if field not in tracked and field not in {"parent_id", "canvas_x", "canvas_y"}
+        ]
+        if untracked:
+            record_event(connection, node_id, changes.get("title", current["title"]), "node.updated", to_value={field: changes[field] for field in untracked})
+        changes["updated_at"] = utc_now()
+        assignments = ", ".join(f"{field} = ?" for field in changes)
+        connection.execute(
+            f"UPDATE nodes SET {assignments} WHERE id = ?",
+            (*changes.values(), node_id),
+        )
+        if "position" in changes:
+            siblings = connection.execute(
+                "SELECT id FROM nodes WHERE parent_id IS ? ORDER BY position, created_at, id",
+                (changes.get("parent_id", current["parent_id"]),),
+            ).fetchall()
+            sibling_ids = [row["id"] for row in siblings]
+            sibling_ids.remove(node_id)
+            new_position = max(0, min(int(changes["position"]), len(sibling_ids)))
+            sibling_ids.insert(new_position, node_id)
+            for position, sibling_id in enumerate(sibling_ids):
+                connection.execute(
+                    "UPDATE nodes SET position = ? WHERE id = ?",
+                    (position, sibling_id),
+                )
+            if "parent_id" in changes and changes["parent_id"] != current["parent_id"]:
+                old_siblings = connection.execute(
+                    "SELECT id FROM nodes WHERE parent_id IS ? ORDER BY position, created_at, id",
+                    (current["parent_id"],),
+                ).fetchall()
+                for position, sibling in enumerate(old_siblings):
+                    connection.execute(
+                        "UPDATE nodes SET position = ? WHERE id = ?",
+                        (position, sibling["id"]),
+                    )
+        row = get_node(connection, node_id)
+        return serialize_node(connection, row, "equal", {})
+
+
+@app.delete("/api/nodes/{node_id}", status_code=204)
+def delete_node(node_id: str) -> Response:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        node = get_node(connection, node_id)
+        record_event(
+            connection,
+            node_id,
+            node["title"],
+            "node.deleted",
+            to_value={"subtree_root": node_id},
+        )
+        connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+    return Response(status_code=204)
+
+
+@app.post("/api/nodes/{node_id}/reset-layout")
+def reset_node_layout(node_id: str) -> dict[str, int | str]:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        root = get_node(connection, node_id)
+        pending = [node_id]
+        subtree: list[sqlite3.Row] = []
+        while pending:
+            current_id = pending.pop()
+            current = get_node(connection, current_id)
+            subtree.append(current)
+            pending.extend(
+                row["id"]
+                for row in connection.execute(
+                    "SELECT id FROM nodes WHERE parent_id = ?", (current_id,)
+                ).fetchall()
+            )
+        changed = 0
+        now = utc_now()
+        for node in subtree:
+            if node["canvas_x"] is None and node["canvas_y"] is None:
+                continue
+            connection.execute(
+                "UPDATE nodes SET canvas_x = NULL, canvas_y = NULL, updated_at = ? WHERE id = ?",
+                (now, node["id"]),
+            )
+            record_event(
+                connection,
+                node["id"],
+                node["title"],
+                "map.layout.reset",
+                from_value={"x": node["canvas_x"], "y": node["canvas_y"]},
+                to_value={"x": None, "y": None},
+            )
+            changed += 1
+        return {"project_id": root["id"], "nodes_reset": changed}
+
+
+@app.get("/api/nodes/{node_id}/history")
+def node_history(node_id: str) -> list[dict[str, Any]]:
+    with connect() as connection:
+        get_node(connection, node_id)
+        rows = connection.execute(
+            "SELECT * FROM events WHERE node_id = ? ORDER BY created_at DESC, id DESC",
+            (node_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "node_id": row["node_id"],
+                "node_title": row["node_title"],
+                "event_type": row["event_type"],
+                "from_value": None if row["from_value"] is None else json_value(row["from_value"]),
+                "to_value": None if row["to_value"] is None else json_value(row["to_value"]),
+                "note": row["note"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+
+@app.post("/api/nodes/{node_id}/dependencies", status_code=201)
+def add_dependency(node_id: str, payload: DependencyCreate) -> dict[str, str]:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        source = get_node(connection, node_id)
+        target = get_node(connection, payload.target_id)
+        if node_id == payload.target_id:
+            raise HTTPException(status_code=409, detail="A node cannot relate to itself")
+        if payload.kind == "depends_on":
+            # source depends on target; adding this edge is invalid if target already depends on source.
+            if is_dependency_reachable(connection, payload.target_id, node_id):
+                raise HTTPException(status_code=409, detail="Dependency would create a cycle")
+        created_at = utc_now()
+        try:
+            connection.execute(
+                "INSERT INTO dependencies (source_id,target_id,kind,created_at) VALUES (?,?,?,?)",
+                (node_id, payload.target_id, payload.kind, created_at),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="This relationship already exists") from exc
+        record_event(
+            connection,
+            node_id,
+            source["title"],
+            "dependency.added",
+            to_value={"target_id": target["id"], "target_title": target["title"], "kind": payload.kind},
+        )
+        return {"source_id": node_id, "target_id": payload.target_id, "kind": payload.kind}
+
+
+def is_dependency_reachable(
+    connection: sqlite3.Connection, start_id: str, sought_id: str
+) -> bool:
+    pending = [start_id]
+    visited: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current == sought_id:
+            return True
+        if current in visited:
+            continue
+        visited.add(current)
+        pending.extend(
+            row["target_id"]
+            for row in connection.execute(
+                "SELECT target_id FROM dependencies WHERE source_id = ? AND kind = 'depends_on'",
+                (current,),
+            ).fetchall()
+        )
+    return False
+
+
+@app.delete("/api/nodes/{node_id}/dependencies/{target_id}", status_code=204)
+def remove_dependency(
+    node_id: str,
+    target_id: str,
+    kind: Literal["depends_on", "blocks", "related"] = Query(default="depends_on"),
+) -> Response:
+    with connect() as connection:
+        source = get_node(connection, node_id)
+        target = get_node(connection, target_id)
+        cursor = connection.execute(
+            "DELETE FROM dependencies WHERE source_id = ? AND target_id = ? AND kind = ?",
+            (node_id, target_id, kind),
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Relationship not found")
+        record_event(
+            connection,
+            node_id,
+            source["title"],
+            "dependency.removed",
+            from_value={"target_id": target_id, "target_title": target["title"], "kind": kind},
+        )
+    return Response(status_code=204)
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(FRONTEND / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=FRONTEND), name="static")

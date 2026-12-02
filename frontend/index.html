@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0d1418">
+    <meta name="description" content="A private, visual space to shape meaningful goals and see your progress clearly.">
+    <title>DISCLOSURE — Personal Goal Tracker</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/progress-map.css">
+    <link rel="stylesheet" href="/static/disclosure-theme.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="DISCLOSURE home"><span class="brand-mark">D</span><span>DISCLOSURE</span></a>
+        <div class="topbar-center" aria-label="Privacy status"><span class="sync-dot"></span><span>Stored on this device</span></div>
+        <button id="top-new-project" class="button button-dark">＋ New project</button>
+      </header>
+      <main>
+        <section class="welcome">
+          <div>
+            <p class="eyebrow">PURPOSE, MADE VISIBLE</p>
+            <h1>Make room for<br><em>what matters.</em></h1>
+            <p class="welcome-copy">A private, living map for the goals that matter to you. You shape the path; DISCLOSURE keeps your progress clear.</p>
+          </div>
+          <div class="overview" aria-label="Goal overview">
+            <div class="overview-stat"><span class="stat-number" id="goal-count">0</span><span class="stat-label">ROOT GOALS</span></div>
+            <div class="overview-divider"></div>
+            <div class="overview-stat"><span class="stat-number" id="active-count">0</span><span class="stat-label">IN MOTION</span></div>
+            <div class="overview-divider"></div>
+            <div class="overview-stat"><span class="stat-number" id="complete-count">0</span><span class="stat-label">COMPLETED</span></div>
+          </div>
+          <div class="disclosure-art" aria-hidden="true"><span class="disclosure-ring ring-one"></span><span class="disclosure-ring ring-two"></span><span class="disclosure-core"></span><span class="disclosure-star star-one">✳</span><span class="disclosure-star star-two">✦</span></div>
+        </section>
+
+        <section class="project-toolbar" aria-label="Project workspace">
+          <label class="project-select-label" for="project-select">PROJECT</label>
+          <select id="project-select" aria-label="Choose a project"></select>
+          <button id="new-project" class="button button-quiet">＋ New project</button>
+          <span id="project-summary" class="project-summary"></span>
+        </section>
+        <section class="workspace map-workspace">
+          <div class="map-column">
+            <div class="section-heading">
+              <div><p class="eyebrow">PROJECT PROGRESS MAP</p><h2 id="project-heading">Select a project</h2></div>
+              <button id="aggregation-toggle" class="text-button" title="Switch progress calculation" aria-pressed="false">Equal weight <span>⌄</span></button>
+            </div>
+            <div class="map-toolbar">
+              <label class="search-box"><span aria-hidden="true">⌕</span><input id="map-search" type="search" placeholder="Find a block in this project" aria-label="Search progress blocks"><kbd>⌘ K</kbd></label>
+              <button id="add-block" class="button button-dark" disabled>＋ Add block</button>
+              <button id="expand-all" class="map-tool-button" title="Expand every branch" aria-label="Expand all">↙</button>
+              <button id="collapse-all" class="map-tool-button" title="Collapse every branch" aria-label="Collapse all">↗</button>
+              <button id="auto-layout" class="map-tool-button" title="Reset automatic layout">Auto layout</button>
+              <button id="undo-map" class="map-tool-button" title="Undo the latest map change" disabled>Undo</button>
+            </div>
+            <div class="canvas-legend"><span><i class="legend-dot root-dot"></i>Project root</span><span><i class="legend-dot branch-dot"></i>Progress block</span><span class="containment-key">Lines show containment, not task dependencies</span><span id="map-result-count" aria-live="polite"></span></div>
+            <div id="project-map-container" class="project-map-container">
+              <svg id="project-map" class="project-map" role="group" aria-label="Project progress flowchart" tabindex="0">
+                <title id="map-title">Project progress flowchart</title>
+                <g id="map-world"></g>
+              </svg>
+              <div id="map-empty" class="map-empty hidden">
+                <span class="empty-icon">✳</span><h3>No project selected yet.</h3>
+                <p>Create a project to start mapping its progress.</p>
+                <button id="empty-new-project" class="button button-dark">＋ Create a project</button>
+              </div>
+              <div id="search-empty" class="map-empty search-empty hidden" role="status">
+                <h3>No matching blocks</h3><p>Try another search.</p>
+              </div>
+              <div class="zoom-controls" aria-label="Map zoom controls">
+                <button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-level">100%</span><button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit-map" aria-label="Fit map to view">Fit</button>
+              </div>
+            </div>
+            <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block to reposition it or drop it on another block to create a child. Use the detail panel to reorder siblings.</p>
+          </div>
+          <aside id="detail-panel" class="detail-panel" aria-live="polite">
+            <div class="detail-placeholder"><span class="placeholder-star">✳</span><h3>Your goals, in focus.</h3><p>Select a node to see its details, progress, and history.</p></div>
+          </aside>
+        </section>
+      </main>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </div>
+    <dialog id="node-dialog">
+      <form id="node-form" method="dialog">
+        <div class="dialog-header"><div><p class="eyebrow" id="dialog-eyebrow">NEW GOAL</p><h2 id="dialog-title">What are you working toward?</h2></div><button type="button" class="icon-button" id="close-dialog" aria-label="Close">×</button></div>
+        <input type="hidden" name="id">
+        <label id="placement-field" class="field-label hidden">Add as
+          <select name="placement">
+            <option value="child">Child block</option>
+            <option value="sibling">Sibling block</option>
+            <option value="branch">New branch</option>
+          </select>
+        </label>
+        <label class="field-label">Name<input name="title" required maxlength="300" placeholder="e.g. Learn to speak Italian"></label>
+        <label class="field-label">Description<textarea name="description" rows="3" placeholder="What does success look like?"></textarea></label>
+        <label class="field-label">Notes<textarea name="notes" rows="2" placeholder="Optional working notes"></textarea></label>
+        <div class="field-row"><label class="field-label">Type<input name="node_type" value="goal" maxlength="80"></label><label class="field-label">Priority<select name="priority"><option value="1">1 · Low</option><option value="2">2</option><option value="3" selected>3 · Normal</option><option value="4">4</option><option value="5">5 · High</option></select></label></div>
+        <div class="field-row"><label class="field-label">Start date<input type="date" name="start_date"></label><label class="field-label">Due date<input type="date" name="due_date"></label></div>
+        <label class="field-label">Tags <span class="label-note">comma separated</span><input name="tags" placeholder="career, learning"></label>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dialog">Cancel</button><button type="submit" class="button button-dark">Save node</button></div>
+      </form>
+    </dialog>
+    <dialog id="dependency-dialog">
+      <form id="dependency-form" method="dialog">
+        <div class="dialog-header"><div><p class="eyebrow">NODE RELATIONSHIP</p><h2>Connect two nodes</h2></div><button type="button" class="icon-button" id="close-dependency-dialog" aria-label="Close">×</button></div>
+        <label class="field-label">Relationship type
+          <select name="kind">
+            <option value="depends_on">This node depends on</option>
+            <option value="blocks">This node blocks</option>
+            <option value="related">Related to</option>
+          </select>
+        </label>
+        <label class="field-label">Node
+          <select name="target_id" required></select>
+        </label>
+        <p class="dialog-help">Dependencies are separate from parent/child structure. Prerequisite cycles are prevented.</p>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dependency-dialog">Cancel</button><button type="submit" class="button button-dark">Add relationship</button></div>
+      </form>
+    </dialog>
+    <script type="module" src="/static/progress-map.js"></script>
+  </body>
+</html>

@@ -1,0 +1,139 @@
+# DISCLOSURE — Personal Goal Tracker
+
+A local-first goal and progress tracker. The tracker is the source of truth; AI/ML and predictive features are intentionally out of scope until the deterministic core is established.
+
+## Run locally
+
+Requires Python 3.10+.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn backend.main:app --reload
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). SQLite data is stored in `data/goals.db` by default. Set `GOAL_TRACKER_DB` to choose another database path. The app does not transmit data or access attachment files; attachment entries are user-managed references.
+
+Run tests with `pytest`.
+
+## Technical architecture
+
+```text
+Browser (HTML/CSS/JavaScript)
+    | JSON over same-origin HTTP
+FastAPI + Pydantic validation
+    | SQLite transactions / foreign keys
+Local SQLite database
+```
+
+- **API:** FastAPI routes and Pydantic request/response validation in `backend/main.py`.
+- **Persistence:** SQLite, with foreign-key enforcement and transactional hierarchy/dependency changes.
+- **UI:** Static, dependency-free frontend in `frontend/`; project workspaces render their existing node hierarchy as an interactive SVG progress map.
+- **Layout:** A deterministic layered-tree layout positions new nodes; optional per-node canvas coordinates persist user drag positions. No graph-layout package or client-side framework is required.
+- **Future modules:** analytics, AI suggestions, ML predictions, and graph analysis should consume tracker history and return recommendations. They must not update authoritative state without user approval.
+- **Local-first boundary:** no authentication, cloud sync, model calls, telemetry, or filesystem attachment reads in this initial version. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
+
+## Database schema
+
+| Table | Purpose |
+|---|---|
+| `nodes` | Current node state, including self-parent relationship, sibling order, optional canvas coordinates, progress override, dates, tags, notes, metadata, and attachment references. |
+| `dependencies` | Non-hierarchical typed edges: `depends_on`, `blocks`, or `related`. |
+| `events` | Append-only activity history. Node title and event payload are snapshotted; deleting a node nulls its reference but preserves its history. |
+
+Important constraints: node IDs are UUIDs; node parent references cascade on subtree deletion; dependency self-edges are rejected; dependency edges are cycle-checked when they represent prerequisite ordering; all timestamps are UTC ISO 8601 strings. A guarded startup migration adds nullable `canvas_x` and `canvas_y` columns to existing databases. Existing nodes and IDs are preserved and receive automatic layout until manually positioned.
+
+### Entity relationship diagram
+
+```text
+                 ┌────────────────────────┐
+                 │         nodes          │
+                 │ id (PK)                │
+                 │ parent_id (FK -> nodes)│─── self-parent tree
+                 └──────────┬─────────────┘
+                      1    / \    1
+                          /   \
+                  0..many     0..many
+                    events   dependencies
+                              (source_id,
+                               target_id)
+```
+
+Dependencies are separate from containment. Each event references a node with `ON DELETE SET NULL`, preserving the event and its title snapshot after node deletion.
+
+### Hierarchy and dependency model
+
+Nodes have unlimited depth and any number of children. Moving a node validates that it cannot become its own ancestor; deletion removes the selected subtree in one transaction. Parent progress is calculated recursively from child effective progress: equal-weight by default, or weighted by child priority. A node's optional `progress_override` takes precedence over aggregation. Child completion never automatically completes its parent. Status transitions are recorded independently from progress.
+
+Dependency direction is `source_id` depends on `target_id` for `depends_on`; `blocks` and `related` are explicit, distinct edge types. Only prerequisite edges are cycle-checked.
+
+## API specification
+
+All endpoints are under `/api`; request/response bodies are JSON.
+
+| Method and path | Behavior |
+|---|---|
+| `GET /api/nodes?aggregation=equal\|weighted` | Return the complete nested hierarchy with calculated progress. |
+| `POST /api/nodes` | Create a root or child node. |
+| `GET /api/nodes/{id}` | Read a node and its direct relationships. |
+| `PATCH /api/nodes/{id}` | Update fields, move/reorder the node, or set/clear its progress override. |
+| `DELETE /api/nodes/{id}` | Delete a node and descendants; event history is retained. |
+| `POST /api/nodes/{id}/reset-layout` | Clear saved canvas positions for that node and its descendants and record the reset in history. |
+| `GET /api/nodes/{id}/history` | Return the append-only event history for a node. |
+| `POST /api/nodes/{id}/dependencies` | Add a typed dependency/relationship. |
+| `DELETE /api/nodes/{id}/dependencies/{target_id}?kind=...` | Remove a typed edge. |
+
+Status values are `not_started`, `in_progress`, `blocked`, `completed`, `paused`, and `cancelled`. Invalid values, missing IDs, invalid parent moves, and dependency cycles return explicit HTTP errors.
+
+## Frontend component structure
+
+```text
+frontend/index.html       application shell and accessible controls
+frontend/styles.css       responsive layout and status/progress styling
+frontend/progress-map.css map, canvas, node, zoom and responsive styles
+frontend/disclosure-theme.css DISCLOSURE dark cinematic brand theme
+frontend/progress-map.js  project selection, SVG graph, layout and API interactions
+```
+
+Each existing root node is treated as an independent project, so current projects remain compatible without IDs or hierarchy rewrites. The selected project opens its own flowchart. Child nodes are progress blocks with customizable names/types and descriptions; adding a child, sibling, or branch reuses the same node table and parent relationship. A new branch is a branch-typed child of the selected node; a sibling is placed beside the selected node under its existing parent.
+
+The DISCLOSURE interface uses a dark cinematic palette, restrained brass accents, and purpose-led copy to keep meaningful goals at the center without turning the workspace into a generic KPI dashboard.
+
+The UI uses SVG rather than React Flow: repository inspection found no React/React Flow dependency or frontend build system. This avoids replacing the existing stack. It provides pan, zoom, fit-to-view, branch collapse/expand, search, auto layout, persistent drag positions, drop-to-reparent, sibling ordering, and a detail panel. A layered tree layout algorithm places automatic nodes. Only parent-child containment is drawn; dependency relationships remain separate and are shown in details.
+
+The Undo control reverses recent create, edit, reorder, and move actions during the current page session. Deletion remains confirmation-protected and is not undoable. Canvas coordinates and hierarchy changes persist in SQLite across restarts.
+
+### UI requirements and acceptance criteria
+
+| Requirement | Acceptance criteria | Coverage |
+|---|---|---|
+| Project workspaces | Open each root node as its own project map; switching projects does not mix their nodes. | Implemented |
+| Create and branch | Create multiple children, siblings, or branches from selected blocks; titles and descriptions are editable. | Implemented |
+| Position and structure | Drag blocks to persist canvas positions; drop onto another node to reparent; use sibling controls to reorder; reject parent cycles. | Implemented |
+| Progress and activity | Show aggregate progress and status; edit details; inspect timestamps and history. | Implemented |
+| Relationships | Draw containment only; show dependency links separately in the detail panel. | Implemented |
+| Layout and navigation | Layered auto layout, zoom/pan, fit-to-view, collapse/expand, and project-scoped search. | Implemented |
+| Undo and destructive actions | Undo recent non-delete map changes in the current page session; require confirmation for subtree deletion and retain history. | Implemented with deletion limitation |
+| Local-first and compatible data | Keep records in local SQLite; migrate old databases additively without replacing existing nodes. | Implemented |
+| Responsive/accessibility | Responsive canvas/detail layout; keyboard-operable controls, focus styling, reduced-motion and forced-colors support. | Implemented |
+| Very large maps | Virtualize or incrementally render thousands of nodes. | Not implemented; performance not yet certified at that scale |
+| React Flow / ELK | Use existing React Flow setup and ELK layout. | Not present in this repository; SVG and a deterministic layered-tree algorithm are used to preserve the existing architecture |
+
+Interaction feedback is inline for load failures, empty projects/search results, saves, and validation errors. Browser checks cover project switching, branching, child creation, detail editing, progress controls, and saved canvas positions.
+
+## Development milestones
+
+1. **Core tracker (implemented):** SQLite model, hierarchy/dependency CRUD, cycle checks, state history, progress aggregation, local browser UI.
+2. **Visualization (core implemented):** project-scoped flowchart, pan/zoom, branch layout, persistent positioning, selection and details. Alternate graph layouts, explicit dependency arrows, and large-tree virtualization remain follow-ups.
+3. **Analytics:** planned/actual tracking, time logs, postponements, deadline-change history, deterministic dependency and progress analysis.
+4. **AI assistance:** editable decomposition proposals and validated natural-language operations, with confirmation for consequential changes.
+5. **Custom ML:** duration/delay/ranking/forecasting/pattern baselines, only after sufficient historical observations and independent evaluation.
+6. **Advanced intelligence:** critical-path analysis, what-if simulation, adaptive schedule recommendations; recommendations remain user-approved.
+
+## Testing strategy
+
+- **Backend unit/API tests:** CRUD validation, nested hierarchy serialization, aggregation policies, status/progress history, move-cycle protection, subtree deletion history retention, dependency cycle checks, canvas-coordinate persistence, additive migration, and layout reset.
+- **Frontend checks:** browser smoke tests for project switching, branch/child creation, progress/detail editing, panning/zooming, drag positioning, and layout reset.
+- **Integration checks:** API operations against isolated temporary SQLite databases; verify transactions and event persistence.
+- **Future AI/ML evaluation:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.

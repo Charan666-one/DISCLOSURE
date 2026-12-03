@@ -43,12 +43,20 @@ Run tests with `pytest`.
 | `APP_ENV` | No | `development` or `production`; defaults to development. |
 | `GOAL_TRACKER_DB` | Production | Absolute SQLite path. Railway uses `/data/goals.db`. |
 | `GOAL_TRACKER_BACKUP_DIR` | No | Backup directory; defaults beside the database in `backups/`. |
+| `GOAL_TRACKER_REMOTE_BACKUP_BUCKET` | No | Optional S3-compatible bucket for an independent verified backup copy. |
+| `GOAL_TRACKER_REMOTE_BACKUP_PREFIX` | No | Optional object-key prefix; defaults to `disclosure`. |
+| `GOAL_TRACKER_REMOTE_BACKUP_REGION` | No | Optional S3 region. |
+| `GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL` | No | Optional S3-compatible endpoint; production endpoints must use HTTPS. |
 | `AUTH_PASSWORD_HASH` | Yes | Argon2id hash produced by `python3 -m backend.password_hash`. |
 | `SESSION_SECRET` | Yes | Random secret of at least 32 bytes, preferably at least 48 bytes. |
 | `ALLOWED_HOSTS` | Production | Comma-separated explicit hostnames; wildcard hosts are rejected. |
 | `TRUSTED_ORIGINS` | Production | Comma-separated exact HTTPS origins, for example `https://disclosure.example.com`; wildcard origins are rejected. |
 
+S3 credentials are obtained through the standard AWS SDK credential chain (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables or an assigned role). Credentials are never stored in source code or printed by the backup command. Remote backup configuration is optional and is not required for application startup.
+
 Production startup validates the password hash, session secret, absolute database path, explicit allowed hosts, and environment name. API documentation is disabled in production. Cookies use `Secure` and `HttpOnly` protections in production.
+
+State-changing browser API requests validate a canonical trusted `Origin`, or the origin extracted from `Referer` when `Origin` is absent. If both headers are absent, the route's existing CSRF checks still apply; missing or invalid CSRF proof is rejected. Login attempts are reserved atomically in SQLite, with a one-hour per-IP window and a bounded 24-hour account-wide escalation window. A successful login clears the corresponding counters.
 
 ## Railway deployment
 
@@ -59,27 +67,46 @@ Create a Railway service from `Charan666-one/DISCLOSURE` on the `main` branch:
 3. Add a persistent volume mounted at `/data`.
 4. Set `GOAL_TRACKER_DB=/data/goals.db`.
 5. Set `APP_ENV=production`, `ALLOWED_HOSTS=<your-public-hostname>`, `TRUSTED_ORIGINS=https://<your-public-hostname>`, `AUTH_PASSWORD_HASH=<Argon2id hash>`, `SESSION_SECRET=<high-entropy secret>`, and `GOAL_TRACKER_BACKUP_DIR=/data/backups`.
-6. Configure the health check path as `/api/health`.
-7. Redeploy. The application listens on Railway's assigned `$PORT`.
+6. Optionally configure `GOAL_TRACKER_REMOTE_BACKUP_BUCKET`, `GOAL_TRACKER_REMOTE_BACKUP_PREFIX`, and `GOAL_TRACKER_REMOTE_BACKUP_REGION`; provide S3 credentials through Railway variables or another supported AWS SDK credential source. Set `GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL` only for an S3-compatible service with an HTTPS endpoint.
+7. Configure the health check path as `/api/health`.
+8. Redeploy. The application listens on Railway's assigned `$PORT`.
 
 Railway environment variables and volume data are both required: neither should be recreated during a redeploy. `.env`, SQLite databases, and backup files must remain out of source control.
 
 ## Backup and restoration
 
-Create an online, integrity-validated SQLite backup with the application stopped or running:
+Create a verified SQLite online backup with the application stopped or running:
 
 ```bash
 python3 -m backend.backup create
 python3 -m backend.backup verify /absolute/path/to/disclosure-backup.sqlite3
 ```
 
-The backup command uses SQLite's supported backup API and writes to `GOAL_TRACKER_BACKUP_DIR` or a `backups/` directory beside the primary database. Restore only while the application is stopped:
+The backup command uses SQLite's online backup API, so it includes committed data from a live WAL database; it never copies the active database file directly. It writes a timestamped, non-overwriting local backup to `GOAL_TRACKER_BACKUP_DIR` or a `backups/` directory beside the primary database, verifies its integrity, and restricts file permissions. If an S3-compatible bucket is configured, it then uploads the verified file with a SHA-256 checksum and conditional non-overwrite request. An upload failure is reported as an error while the verified local backup is retained.
+
+On Railway, `/data/backups` and `/data/goals.db` share the same persistent volume and are **not** independent disaster recovery. An independent copy is available only after configuring a separate S3-compatible bucket/account or service and successfully testing an upload. Remote backups are not scheduled automatically; run the backup command from an environment with the configured credentials.
+
+### Recovery workflow
+
+1. Stop the application so no process is writing to the database.
+2. Retrieve the selected object from the independent destination to a local file or the deployment environment's temporary storage. For S3, use the configured SDK credentials and the matching bucket/key.
+3. Verify the retrieved file before restoring:
+
+   ```bash
+   python3 -m backend.backup verify /absolute/path/to/retrieved-backup.sqlite3
+   ```
+
+4. Restore the selected backup while the application remains stopped:
 
 ```bash
-python3 -m backend.backup restore /absolute/path/to/disclosure-backup.sqlite3 --confirm
+python3 -m backend.backup restore /absolute/path/to/retrieved-backup.sqlite3 --confirm
 ```
 
-Restore replaces only the configured `GOAL_TRACKER_DB` after validating the source backup. Keep a copy of the backup separately from `/data`, test restoration regularly, and retain Railway volume snapshots in addition to application backups. Never restore or copy a live WAL database file as if it were a standalone database.
+5. The restore command validates the source and staged database, then creates a verified pre-restore backup of the current database before replacing it. If validation or pre-restore backup creation fails, replacement does not proceed.
+6. Restart the application and check `/api/health`.
+7. Sign in and verify expected projects and history are present; confirm that a new change persists after an application restart.
+
+Keep the independent copy separate from `/data`, test restoration regularly, and retain Railway volume snapshots as an additional recovery layer. Never restore or copy a live WAL database file as if it were a standalone database.
 
 ## Technical architecture
 

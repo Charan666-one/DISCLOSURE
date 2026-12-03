@@ -29,7 +29,7 @@ from backend.auth import (
     generate_token,
     token_digest,
 )
-from backend.config import DEFAULT_DB, ROOT, load_settings
+from backend.config import DEFAULT_DB, ROOT, load_settings, normalize_origin
 
 FRONTEND = ROOT / "frontend"
 STATUSES = ("not_started", "in_progress", "blocked", "completed", "paused", "cancelled")
@@ -401,14 +401,23 @@ async def protect_private_api(request: Request, call_next):
         request._body = body
 
         origin = request.headers.get("origin")
-        if origin:
-            normalized_origin = origin.rstrip("/")
-            if normalized_origin not in settings.trusted_origins:
+        referer = request.headers.get("referer")
+        if origin is not None or referer is not None:
+            try:
+                request_origin = (
+                    normalize_origin(origin)
+                    if origin is not None
+                    else normalize_origin(referer or "", allow_referer_path=True)
+                )
+            except ValueError:
+                request_origin = None
+            if request_origin not in settings.trusted_origins:
                 return _add_security_headers(JSONResponse(
                     status_code=403,
                     content={"detail": "Origin not allowed"},
                     headers={"Cache-Control": "no-store"},
                 ), settings)
+        # Originless clients still need valid CSRF proof in the route/session checks below.
 
     if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
         try:
@@ -471,62 +480,107 @@ def _account_login_key(secret: str) -> str:
     return token_digest("disclosure-single-account", secret)
 
 
-def _login_state_allowed(client_key: str, account_key: str, now: int) -> bool:
+CLIENT_LOGIN_WINDOW_SECONDS = 3600
+ACCOUNT_LOGIN_WINDOW_SECONDS = 24 * 3600
+
+
+def _record_login_attempt(
+    connection: sqlite3.Connection,
+    key: str,
+    account_wide: bool,
+    now: int,
+) -> None:
+    previous = connection.execute(
+        "SELECT failures, window_started_at FROM login_attempts WHERE client_key_hash = ?",
+        (key,),
+    ).fetchone()
+    window_seconds = (
+        ACCOUNT_LOGIN_WINDOW_SECONDS if account_wide else CLIENT_LOGIN_WINDOW_SECONDS
+    )
+    if previous is None or now - previous["window_started_at"] >= window_seconds:
+        failures = 1
+        window_started_at = now
+    else:
+        failures = previous["failures"] + 1
+        window_started_at = previous["window_started_at"]
+
+    if account_wide:
+        if failures >= 40:
+            blocked_until = now + 3600
+        elif failures >= 20:
+            blocked_until = now + 1800
+        elif failures >= 10:
+            blocked_until = now + 900
+        else:
+            blocked_until = None
+    else:
+        blocked_until = now + 900 if failures >= 5 else None
+
+    connection.execute(
+        """INSERT INTO login_attempts
+           (client_key_hash, failures, window_started_at, blocked_until)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(client_key_hash) DO UPDATE SET
+               failures = excluded.failures,
+               window_started_at = excluded.window_started_at,
+               blocked_until = excluded.blocked_until""",
+        (key, failures, window_started_at, blocked_until),
+    )
+
+
+def _reserve_login_attempt(
+    client_key: str,
+    account_key: str,
+    now: int | None = None,
+) -> int | None:
+    """Atomically reserve a login attempt before the expensive password check."""
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        for key in (client_key, account_key):
-            previous = connection.execute(
-                "SELECT failures, window_started_at, blocked_until FROM login_attempts WHERE client_key_hash = ?",
-                (key,),
-            ).fetchone()
-            if previous is not None and previous["blocked_until"] is not None:
-                if previous["blocked_until"] > now:
-                    return False
-    return True
-
-
-def _record_failed_login(client_key: str, account_key: str, now: int) -> None:
-    with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        for key, account_wide in ((client_key, False), (account_key, True)):
-            previous = connection.execute(
-                "SELECT failures, window_started_at, blocked_until FROM login_attempts WHERE client_key_hash = ?",
-                (key,),
-            ).fetchone()
-            if previous is None or now - previous["window_started_at"] >= 3600:
-                failures = 1
-                window_started_at = now
-            else:
-                failures = previous["failures"] + 1
-                window_started_at = previous["window_started_at"]
-
-            if account_wide:
-                if failures >= 40:
-                    blocked_until = now + 3600
-                elif failures >= 20:
-                    blocked_until = now + 1800
-                elif failures >= 10:
-                    blocked_until = now + 900
-                else:
-                    blocked_until = None
-            else:
-                blocked_until = now + 900 if failures >= 5 else None
-
+        try:
+            current_time = int(time.time()) if now is None else now
             connection.execute(
-                """INSERT OR REPLACE INTO login_attempts
-                   (client_key_hash, failures, window_started_at, blocked_until)
-                   VALUES (?, ?, ?, ?)""",
-                (key, failures, window_started_at, blocked_until),
+                "DELETE FROM login_attempts WHERE window_started_at <= ? "
+                "AND (blocked_until IS NULL OR blocked_until <= ?)",
+                (
+                    current_time - ACCOUNT_LOGIN_WINDOW_SECONDS,
+                    current_time,
+                ),
             )
+            keys = tuple(dict.fromkeys((client_key, account_key)))
+            blocked_until = []
+            for key in keys:
+                row = connection.execute(
+                    "SELECT blocked_until FROM login_attempts WHERE client_key_hash = ?",
+                    (key,),
+                ).fetchone()
+                if (
+                    row is not None
+                    and row["blocked_until"] is not None
+                    and row["blocked_until"] > current_time
+                ):
+                    blocked_until.append(row["blocked_until"])
+            if blocked_until:
+                retry_after = max(blocked_until) - current_time
+                connection.rollback()
+                return retry_after
+
+            _record_login_attempt(connection, client_key, False, current_time)
+            if account_key != client_key:
+                _record_login_attempt(connection, account_key, True, current_time)
+            connection.commit()
+            return None
+        except BaseException:
+            connection.rollback()
+            raise
 
 
-def _reset_login_protection(client_key: str, account_key: str) -> None:
-    with connect() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM login_attempts WHERE client_key_hash IN (?, ?)",
-            (client_key, account_key),
-        )
+def _reset_login_protection(
+    connection: sqlite3.Connection, client_key: str, account_key: str
+) -> None:
+    connection.execute(
+        "DELETE FROM login_attempts WHERE client_key_hash IN (?, ?)",
+        (client_key, account_key),
+    )
 
 
 def _set_csrf_cookie(response: Response, token: str, secure: bool, max_age: int) -> None:
@@ -582,12 +636,12 @@ def login(payload: LoginPayload, request: Request, response: Response) -> dict[s
 
     client_key = _login_client_key(request, settings.session_secret)
     account_key = _account_login_key(settings.session_secret)
-    now = int(time.time())
-    if not _login_state_allowed(client_key, account_key, now):
+    retry_after = _reserve_login_attempt(client_key, account_key)
+    if retry_after is not None:
         raise HTTPException(
             status_code=429,
             detail="Too many sign-in attempts. Try again later.",
-            headers={"Retry-After": "900"},
+            headers={"Retry-After": str(retry_after)},
         )
 
     try:
@@ -595,22 +649,24 @@ def login(payload: LoginPayload, request: Request, response: Response) -> dict[s
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         password_valid = False
     if not password_valid:
-        _record_failed_login(client_key, account_key, now)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+    now = int(time.time())
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM login_attempts WHERE client_key_hash IN (?, ?)",
-            (client_key, account_key),
-        )
-        connection.execute("DELETE FROM auth_sessions")
-        connection.execute(
-            "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
-        )
-        session_token, csrf_token, expires_at = create_session(
-            connection, settings.session_secret, now
-        )
+        try:
+            _reset_login_protection(connection, client_key, account_key)
+            connection.execute("DELETE FROM auth_sessions")
+            connection.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
+            )
+            session_token, csrf_token, expires_at = create_session(
+                connection, settings.session_secret, now
+            )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
     _set_auth_cookies(
         response,
         session_token,
@@ -633,6 +689,11 @@ def logout(request: Request, response: Response) -> Response:
             connection.execute(
                 "DELETE FROM auth_sessions WHERE token_hash = ?", (session["token_hash"],)
             )
+        elif not csrf_matches(
+            request.cookies.get(CSRF_COOKIE),
+            request.headers.get("X-CSRF-Token"),
+        ):
+            raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
     _delete_auth_cookies(response, settings.production)
     response.status_code = 204
     response.body = b""

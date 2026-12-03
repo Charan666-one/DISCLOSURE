@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -10,7 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from backend.config import load_settings
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+from backend.config import Settings, load_settings
 
 
 REQUIRED_TABLES = {"nodes", "dependencies", "events"}
@@ -19,6 +25,10 @@ REQUIRED_COLUMNS = {
     "dependencies": {"source_id", "target_id", "kind", "created_at"},
     "events": {"id", "node_id", "node_title", "event_type", "created_at"},
 }
+
+
+class BackupUploadError(RuntimeError):
+    pass
 
 
 def _readonly_connection(path: Path) -> sqlite3.Connection:
@@ -86,6 +96,51 @@ def create_backup(database_path: Path, backup_directory: Path) -> Path:
     return destination
 
 
+def upload_independent_backup(backup_path: Path, settings: Settings) -> str | None:
+    bucket = settings.remote_backup_bucket
+    if bucket is None:
+        return None
+
+    verify_backup(backup_path)
+    prefix = settings.remote_backup_prefix
+    key = f"{prefix}/{backup_path.name}" if prefix else backup_path.name
+    try:
+        client = boto3.client(
+            "s3",
+            region_name=settings.remote_backup_region,
+            endpoint_url=settings.remote_backup_endpoint_url,
+        )
+        with backup_path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                checksum.update(chunk)
+            source.seek(0)
+            client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=source,
+                ContentLength=size,
+                ContentType="application/vnd.sqlite3",
+                ChecksumSHA256=base64.b64encode(checksum.digest()).decode("ascii"),
+                IfNoneMatch="*",
+            )
+    except ClientError as exc:
+        error_code = exc.response.get("Error", {}).get("Code")
+        if not isinstance(error_code, str) or not re.fullmatch(
+            r"[A-Za-z0-9._-]{1,64}", error_code
+        ):
+            error_code = "remote service error"
+        raise BackupUploadError(
+            f"S3-compatible backup upload failed ({error_code})"
+        ) from None
+    except (BotoCoreError, OSError) as exc:
+        raise BackupUploadError(
+            f"S3-compatible backup upload failed ({type(exc).__name__})"
+        ) from None
+    return f"s3://{bucket}/{key}"
+
+
 def restore_backup(
     backup_path: Path,
     database_path: Path,
@@ -142,11 +197,24 @@ def main(argv: list[str] | None = None) -> int:
     restore_parser.add_argument("backup", type=Path)
     restore_parser.add_argument("--confirm", action="store_true", help="Confirm replacing the configured database")
     args = parser.parse_args(argv)
-    settings = load_settings(validate=False)
 
     try:
+        settings = load_settings(validate=False)
         if args.command == "create":
-            print(create_backup(settings.database_path, settings.backup_directory))
+            backup_path = create_backup(
+                settings.database_path, settings.backup_directory
+            )
+            print(backup_path)
+            if settings.remote_backup_bucket:
+                try:
+                    remote_path = upload_independent_backup(backup_path, settings)
+                except BackupUploadError as exc:
+                    print(
+                        f"{exc}; verified local backup retained at {backup_path}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(f"Independent backup uploaded to {remote_path}")
         elif args.command == "verify":
             verify_backup(args.backup)
             print("Backup integrity verified.")

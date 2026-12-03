@@ -20,7 +20,7 @@ if [ ! -x "$PYTHON" ]; then
   python3 -m venv .venv
 fi
 
-if ! "$PYTHON" -c 'import argon2, fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "$PYTHON" -c 'import argon2, boto3, fastapi, uvicorn' >/dev/null 2>&1; then
   printf '%s\n' "Installing project dependencies..."
   "$PYTHON" -m pip install -r requirements.txt
 fi

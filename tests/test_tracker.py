@@ -1,14 +1,27 @@
-import pytest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
 import sqlite3
 import stat
+import time
+
+import pytest
+from fastapi import HTTPException, Response
 from fastapi.testclient import TestClient
 from argon2 import PasswordHasher
+from botocore.exceptions import ClientError
+from starlette.requests import Request
 
+from backend import backup as backup_module
 from backend import main
 from backend.auth import SESSION_COOKIE, token_digest
-from backend.backup import create_backup, restore_backup, verify_backup
+from backend.backup import (
+    create_backup,
+    restore_backup,
+    upload_independent_backup,
+    verify_backup,
+)
 from backend.config import load_settings
-from backend import main
 
 
 @pytest.fixture
@@ -18,6 +31,10 @@ def unauthenticated_client(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_PASSWORD_HASH", PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1).hash("test-password"))
     monkeypatch.setenv("SESSION_SECRET", "test-session-secret-with-at-least-32-bytes")
     monkeypatch.setenv("ALLOWED_HOSTS", "testserver")
+    monkeypatch.setenv(
+        "TRUSTED_ORIGINS",
+        "https://disclosure.example,http://localhost:8000,http://127.0.0.1:8000",
+    )
     main.initialize_database()
     with TestClient(main.app) as test_client:
         yield test_client
@@ -89,9 +106,17 @@ def test_private_api_requires_authentication_and_health_is_public(unauthenticate
 
 
 def test_logout_revokes_the_current_session(client):
-    response = client.post("/api/auth/logout")
+    response = client.post(
+        "/api/auth/logout",
+        headers={"Origin": "https://disclosure.example"},
+    )
     assert response.status_code == 204
     assert client.get("/api/nodes").status_code == 401
+
+
+def test_logout_without_a_session_still_requires_csrf(unauthenticated_client):
+    response = unauthenticated_client.post("/api/auth/logout")
+    assert response.status_code == 403
 
 
 def test_state_changes_require_csrf(client):
@@ -261,6 +286,134 @@ def test_sqlite_backup_can_be_verified_and_restored(client, tmp_path):
     assert row == (project["id"], "Preserved project")
 
 
+def test_local_backup_never_overwrites_an_existing_timestamp(client, tmp_path, monkeypatch):
+    fixed_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    class FixedDatetime:
+        @staticmethod
+        def now(tz=None):
+            return fixed_time
+
+    monkeypatch.setattr(backup_module, "datetime", FixedDatetime)
+    backup_directory = tmp_path / "backups"
+    first_backup = create_backup(main.db_path(), backup_directory)
+    first_contents = first_backup.read_bytes()
+
+    with pytest.raises(FileExistsError):
+        create_backup(main.db_path(), backup_directory)
+
+    assert first_backup.read_bytes() == first_contents
+    verify_backup(first_backup)
+
+
+def test_online_backup_includes_committed_wal_data(tmp_path):
+    database_path = tmp_path / "wal-source.db"
+    connection = sqlite3.connect(database_path)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.executescript(
+        """
+        CREATE TABLE nodes (
+            id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, position INTEGER,
+            created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE dependencies (
+            source_id TEXT, target_id TEXT, kind TEXT, created_at TEXT
+        );
+        CREATE TABLE events (
+            id TEXT, node_id TEXT, node_title TEXT, event_type TEXT, created_at TEXT
+        );
+        """
+    )
+    connection.execute(
+        "INSERT INTO nodes VALUES ('wal-node', 'Committed in WAL', NULL, 0, 'now', 'now')"
+    )
+    connection.commit()
+    wal_path = Path(f"{database_path}-wal")
+    assert wal_path.is_file() and wal_path.stat().st_size > 0
+
+    backup_path = create_backup(database_path, tmp_path / "backups")
+    with sqlite3.connect(backup_path) as backup_connection:
+        title = backup_connection.execute(
+            "SELECT title FROM nodes WHERE id = 'wal-node'"
+        ).fetchone()[0]
+    connection.close()
+    assert title == "Committed in WAL"
+
+
+def test_remote_backup_configuration_and_successful_upload(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_BUCKET", "disclosure-independent")
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_PREFIX", "/private/archive/")
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_REGION", "us-east-1")
+    monkeypatch.setenv(
+        "GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL", "https://objects.example/"
+    )
+    settings = load_settings(validate=True)
+    assert settings.remote_backup_bucket == "disclosure-independent"
+    assert settings.remote_backup_prefix == "private/archive"
+    assert settings.remote_backup_endpoint_url == "https://objects.example"
+
+    backup_path = create_backup(main.db_path(), tmp_path / "local")
+
+    class FakeS3Client:
+        def put_object(self, **parameters):
+            self.parameters = parameters
+            self.body = parameters["Body"].read()
+
+    fake_client = FakeS3Client()
+    monkeypatch.setattr(
+        backup_module.boto3,
+        "client",
+        lambda service, **options: fake_client,
+    )
+    remote_path = upload_independent_backup(backup_path, settings)
+
+    assert remote_path == (
+        "s3://disclosure-independent/private/archive/" + backup_path.name
+    )
+    assert fake_client.parameters["IfNoneMatch"] == "*"
+    assert fake_client.parameters["ChecksumSHA256"]
+    assert fake_client.body == backup_path.read_bytes()
+
+
+def test_failed_remote_upload_reports_error_and_keeps_local_backup(
+    unauthenticated_client, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("GOAL_TRACKER_BACKUP_DIR", str(tmp_path / "local-backups"))
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_BUCKET", "disclosure-independent")
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_PREFIX", "private/archive")
+    monkeypatch.delenv("GOAL_TRACKER_REMOTE_BACKUP_REGION", raising=False)
+    monkeypatch.delenv("GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL", raising=False)
+    secret_text = "do-not-print-this-test-secret"
+
+    class FailingS3Client:
+        def put_object(self, **parameters):
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDenied",
+                        "Message": secret_text,
+                    }
+                },
+                "PutObject",
+            )
+
+    monkeypatch.setattr(
+        backup_module.boto3,
+        "client",
+        lambda service, **options: FailingS3Client(),
+    )
+    assert backup_module.main(["create"]) == 1
+    output = capsys.readouterr()
+
+    local_backups = list((tmp_path / "local-backups").glob("disclosure-*.sqlite3"))
+    assert len(local_backups) == 1
+    verify_backup(local_backups[0])
+    assert str(local_backups[0]) in output.out
+    assert str(local_backups[0]) in output.err
+    assert "AccessDenied" in output.err
+    assert secret_text not in output.out + output.err
+
+
 def test_database_data_survives_application_restart(client):
     project = create_node(client, "Persistent project")
     with TestClient(main.app) as restarted:
@@ -275,7 +428,7 @@ def test_database_data_survives_application_restart(client):
     assert roots[0]["id"] == project["id"]
 
 
-def test_malicious_origin_is_rejected_but_missing_origin_is_allowed(client):
+def test_origin_referer_and_originless_csrf_policy(client):
     malicious = client.post(
         "/api/nodes",
         json={"title": "Malicious"},
@@ -284,8 +437,119 @@ def test_malicious_origin_is_rejected_but_missing_origin_is_allowed(client):
     assert malicious.status_code == 403
     assert malicious.json()["detail"] == "Origin not allowed"
 
-    missing_origin = client.post("/api/nodes", json={"title": "Allowed"})
-    assert missing_origin.status_code == 201
+    wrong_port = client.post(
+        "/api/nodes",
+        json={"title": "Wrong port"},
+        headers={"Origin": "https://disclosure.example:8443"},
+    )
+    assert wrong_port.status_code == 403
+
+    malformed = client.post(
+        "/api/nodes",
+        json={"title": "Malformed"},
+        headers={"Origin": "https://disclosure.example/path"},
+    )
+    assert malformed.status_code == 403
+
+    trusted_origin = client.post(
+        "/api/nodes",
+        json={"title": "Trusted origin"},
+        headers={"Origin": "https://disclosure.example"},
+    )
+    assert trusted_origin.status_code == 201
+
+    trusted_referer = client.post(
+        "/api/nodes",
+        json={"title": "Trusted referer"},
+        headers={"Referer": "https://disclosure.example/projects/1?view=map"},
+    )
+    assert trusted_referer.status_code == 201
+
+    malicious_referer = client.post(
+        "/api/nodes",
+        json={"title": "Malicious referer"},
+        headers={"Referer": "https://evil.example/form"},
+    )
+    assert malicious_referer.status_code == 403
+
+    originless_with_csrf = client.post(
+        "/api/nodes",
+        json={"title": "Originless client"},
+    )
+    assert originless_with_csrf.status_code == 201
+
+    client.headers.pop("X-CSRF-Token")
+    originless_without_csrf = client.post(
+        "/api/nodes",
+        json={"title": "Originless without csrf"},
+    )
+    assert originless_without_csrf.status_code == 403
+
+
+def test_trusted_origin_normalization_and_malformed_origin_config(monkeypatch):
+    monkeypatch.setenv("TRUSTED_ORIGINS", "https://Disclosure.example:443/")
+    settings = load_settings(validate=False)
+    assert settings.trusted_origins == ("https://disclosure.example",)
+
+    monkeypatch.setenv("TRUSTED_ORIGINS", "https://disclosure.example/path")
+    with pytest.raises(RuntimeError, match="valid web origins"):
+        load_settings(validate=False)
+
+
+def test_login_origin_and_csrf_protection(unauthenticated_client):
+    csrf = unauthenticated_client.get("/api/auth/csrf").json()["csrf_token"]
+    malicious = unauthenticated_client.post(
+        "/api/auth/login",
+        json={"password": "test-password"},
+        headers={
+            "Origin": "https://evil.example",
+            "X-CSRF-Token": csrf,
+        },
+    )
+    assert malicious.status_code == 403
+
+    missing_token = unauthenticated_client.post(
+        "/api/auth/login",
+        json={"password": "test-password"},
+        headers={"Origin": "https://disclosure.example"},
+    )
+    assert missing_token.status_code == 403
+
+    success = unauthenticated_client.post(
+        "/api/auth/login",
+        json={"password": "test-password"},
+        headers={
+            "Origin": "https://disclosure.example",
+            "X-CSRF-Token": csrf,
+        },
+    )
+    assert success.status_code == 200
+
+
+def test_logout_rejects_missing_or_untrusted_csrf(client):
+    untrusted = client.post(
+        "/api/auth/logout",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert untrusted.status_code == 403
+
+    missing_csrf = client.post(
+        "/api/auth/logout",
+        headers={
+            "Origin": "https://disclosure.example",
+            "X-CSRF-Token": "",
+        },
+    )
+    assert missing_csrf.status_code == 403
+
+    valid = client.post(
+        "/api/auth/logout",
+        headers={
+            "Referer": "https://disclosure.example/account",
+            "X-CSRF-Token": client.headers["X-CSRF-Token"],
+        },
+    )
+    assert valid.status_code == 204
 
 
 def test_security_headers_are_added_to_success_and_error_responses(client):
@@ -304,24 +568,177 @@ def test_account_wide_login_tracking_covers_distributed_ip_attempts(unauthentica
         "test-session-secret-with-at-least-32-bytes"
     )
     now = 1000
-    for index in range(9):
-        main._record_failed_login(
-            f"ip-{index}",
-            account_key,
-            now,
-        )
-    assert main._login_state_allowed(
-        "ip-9",
-        account_key,
-        now,
-    )
+    for index in range(10):
+        assert main._reserve_login_attempt(f"ip-{index}", account_key, now) is None
+    assert main._reserve_login_attempt("ip-10", account_key, now) == 900
 
-    main._record_failed_login("ip-9", account_key, now)
-    assert not main._login_state_allowed(
-        "ip-10",
-        account_key,
-        now,
+
+def test_failed_login_attempt_persists_after_reopening_database(unauthenticated_client):
+    csrf = unauthenticated_client.get("/api/auth/csrf").json()["csrf_token"]
+    response = unauthenticated_client.post(
+        "/api/auth/login",
+        json={"password": "incorrect"},
+        headers={"X-CSRF-Token": csrf},
     )
+    assert response.status_code == 401
+
+    account_key = main._account_login_key(
+        "test-session-secret-with-at-least-32-bytes"
+    )
+    client_key = token_digest(
+        "testclient", "test-session-secret-with-at-least-32-bytes"
+    )
+    with sqlite3.connect(main.db_path()) as reopened:
+        rows = dict(
+            reopened.execute(
+                "SELECT client_key_hash, failures FROM login_attempts"
+            ).fetchall()
+        )
+    assert rows[client_key] == 1
+    assert rows[account_key] == 1
+
+
+def test_concurrent_login_attempt_reservations_cannot_bypass_account_limit(
+    unauthenticated_client,
+):
+    csrf = unauthenticated_client.get("/api/auth/csrf").json()["csrf_token"]
+
+    def reserve(index):
+        ip_address = f"198.51.100.{index + 1}"
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/auth/login",
+                "raw_path": b"/api/auth/login",
+                "query_string": b"",
+                "headers": [
+                    (b"cookie", f"disclosure_csrf={csrf}".encode()),
+                    (b"x-csrf-token", csrf.encode()),
+                ],
+                "server": ("testserver", 80),
+                "client": (ip_address, 12345),
+                "root_path": "",
+            }
+        )
+        try:
+            main.login(
+                main.LoginPayload(password="incorrect"),
+                request,
+                Response(),
+            )
+        except HTTPException as exc:
+            return exc.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        results = list(executor.map(reserve, range(40)))
+
+    assert results.count(401) == 10
+    assert results.count(429) == 30
+    account_key = main._account_login_key(
+        "test-session-secret-with-at-least-32-bytes"
+    )
+    with main.connect() as connection:
+        account_failures = connection.execute(
+            "SELECT failures FROM login_attempts WHERE client_key_hash = ?",
+            (account_key,),
+        ).fetchone()[0]
+    assert account_failures == 10
+
+
+def test_account_lockout_progressively_escalates_and_stays_bounded(
+    unauthenticated_client,
+):
+    for threshold, expected_retry_after in ((10, 900), (20, 1800), (40, 3600)):
+        account_key = f"progressive-account-{threshold}"
+        now = 1000
+        admitted = 0
+        while admitted < threshold:
+            retry_after = main._reserve_login_attempt(
+                f"progressive-ip-{threshold}-{admitted}",
+                account_key,
+                now,
+            )
+            if retry_after is None:
+                admitted += 1
+            else:
+                now += retry_after
+
+        assert (
+            main._reserve_login_attempt(
+                f"progressive-ip-{threshold}-next", account_key, now
+            )
+            == expected_retry_after
+        )
+
+
+def test_ip_throttle_and_expired_window_recovery(unauthenticated_client):
+    account_key = main._account_login_key(
+        "test-session-secret-with-at-least-32-bytes"
+    )
+    for _ in range(5):
+        assert main._reserve_login_attempt("same-ip", account_key, 1000) is None
+    assert main._reserve_login_attempt("same-ip", account_key, 1000) == 900
+
+    assert main._reserve_login_attempt("same-ip", account_key, 4600) is None
+    client_key = "same-ip"
+    with main.connect() as connection:
+        row = connection.execute(
+            "SELECT failures, window_started_at, blocked_until FROM login_attempts "
+            "WHERE client_key_hash = ?",
+            (client_key,),
+        ).fetchone()
+    assert tuple(row) == (1, 4600, None)
+
+
+def test_account_login_window_expires(unauthenticated_client):
+    account_key = main._account_login_key(
+        "test-session-secret-with-at-least-32-bytes"
+    )
+    for index in range(10):
+        assert (
+            main._reserve_login_attempt(f"expired-window-ip-{index}", account_key, 1000)
+            is None
+        )
+    assert main._reserve_login_attempt("expired-window-next", account_key, 1000) == 900
+    assert (
+        main._reserve_login_attempt(
+            "expired-window-next-day", account_key, 1000 + main.ACCOUNT_LOGIN_WINDOW_SECONDS
+        )
+        is None
+    )
+    with main.connect() as connection:
+        stale_rows = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE client_key_hash = ?",
+            ("expired-window-ip-0",),
+        ).fetchone()[0]
+    assert stale_rows == 0
+
+
+def test_successful_login_resets_client_and_account_counters(unauthenticated_client):
+    secret = "test-session-secret-with-at-least-32-bytes"
+    client_key = token_digest("testclient", secret)
+    account_key = main._account_login_key(secret)
+    now = int(time.time())
+    for _ in range(4):
+        assert main._reserve_login_attempt(client_key, account_key, now=now) is None
+
+    csrf = unauthenticated_client.get("/api/auth/csrf").json()["csrf_token"]
+    response = unauthenticated_client.post(
+        "/api/auth/login",
+        json={"password": "test-password"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200
+    with main.connect() as connection:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM login_attempts WHERE client_key_hash IN (?, ?)",
+            (client_key, account_key),
+        ).fetchone()[0]
+    assert count == 0
 
 
 def test_successful_login_rotates_session_tokens(client):
@@ -362,6 +779,14 @@ def test_production_settings_require_explicit_security_configuration(monkeypatch
     settings = load_settings(validate=True)
     assert settings.production
     assert settings.trusted_origins == ("https://disclosure.example",)
+
+
+def test_production_s3_endpoint_requires_https(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_BUCKET", "disclosure-independent")
+    monkeypatch.setenv("GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL", "http://objects.example")
+    with pytest.raises(RuntimeError, match="must use HTTPS in production"):
+        load_settings(validate=False)
 
 
 def test_input_boundaries_reject_oversized_fields(client):
@@ -423,3 +848,33 @@ def test_restore_creates_pre_restore_backup_and_preserves_recovery_copy(client, 
             for row in restored.execute("SELECT title FROM nodes")
         ]
     assert titles == [original["title"]]
+
+
+def test_restore_replace_failure_preserves_current_database(
+    client, tmp_path, monkeypatch
+):
+    create_node(client, "Before restore")
+    source_backup = create_backup(main.db_path(), tmp_path / "sources")
+    create_node(client, "Must survive failed restore")
+
+    def fail_replace(source, destination):
+        raise OSError("simulated replacement failure")
+
+    monkeypatch.setattr(backup_module.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replacement failure"):
+        restore_backup(
+            source_backup,
+            main.db_path(),
+            tmp_path / "pre-restore-backups",
+        )
+
+    with sqlite3.connect(main.db_path()) as current:
+        titles = {
+            row[0] for row in current.execute("SELECT title FROM nodes")
+        }
+    assert titles == {"Before restore", "Must survive failed restore"}
+    pre_restore_backups = list(
+        (tmp_path / "pre-restore-backups").glob("disclosure-*.sqlite3")
+    )
+    assert len(pre_restore_backups) == 1
+    verify_backup(pre_restore_backups[0])

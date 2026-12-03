@@ -60,6 +60,11 @@
 .detail-panel{max-height:calc(100vh - 40px);overflow:auto}
 .detail-description{white-space:pre-wrap}
 .detail-description-empty{color:#a1a69f;font-style:italic}
+.detail-progress-bar{display:block;width:100%;height:6px;border:0;border-radius:5px;overflow:hidden}
+.detail-progress-bar::-webkit-progress-bar{background:#edf0e9;border-radius:5px}
+.detail-progress-bar::-webkit-progress-value{background:#87a27d;border-radius:5px}
+.detail-progress-bar::-moz-progress-bar{background:#87a27d;border-radius:5px}
+.branch-0{--branch-color:#718c67}.branch-1{--branch-color:#8198ad}.branch-2{--branch-color:#bd9670}.branch-3{--branch-color:#947eaa}.branch-4{--branch-color:#6f9b9b}.branch-5{--branch-color:#bb7d78}.branch-6{--branch-color:#96a25e}
 .detail-notes{margin:9px 0 14px;padding:10px;background:#f8f9f6;border-radius:6px}
 .detail-notes p{margin:5px 0 0;color:#6f766d;font-size:10px;line-height:1.55;white-space:pre-wrap}
 .detail-add-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:18px;padding-top:13px;border-top:1px solid #edf0ea}

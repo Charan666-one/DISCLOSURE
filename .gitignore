@@ -7,6 +7,8 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+backups/
+!backups/.gitkeep
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

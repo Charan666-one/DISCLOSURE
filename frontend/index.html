@@ -6,16 +6,30 @@
     <meta name="theme-color" content="#0d1418">
     <meta name="description" content="A private, visual space to shape meaningful goals and see your progress clearly.">
     <title>DISCLOSURE — Personal Goal Tracker</title>
+    <link rel="icon" type="image/png" href="/static/disclosure-mark.png">
     <link rel="stylesheet" href="/static/styles.css">
     <link rel="stylesheet" href="/static/progress-map.css">
     <link rel="stylesheet" href="/static/disclosure-theme.css">
   </head>
   <body>
-    <div class="app-shell">
+    <section id="login-screen" class="login-screen hidden" aria-labelledby="login-title">
+      <a class="brand login-brand" href="/" aria-label="DISCLOSURE home"><img class="brand-logo" src="/static/disclosure-mark.png" alt=""><span>DISCLOSURE</span></a>
+      <form id="login-form" class="login-card">
+        <p class="eyebrow">YOUR PRIVATE WORKSPACE</p>
+        <h1 id="login-title">Welcome back.</h1>
+        <p>Sign in to continue to your goals and progress map.</p>
+        <label class="field-label" for="login-password">Password
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+        </label>
+        <p id="login-error" class="login-error" role="alert" aria-live="polite"></p>
+        <button id="login-submit" class="button button-dark" type="submit">Sign in</button>
+      </form>
+    </section>
+    <div class="app-shell hidden">
       <header class="topbar">
-        <a class="brand" href="/" aria-label="DISCLOSURE home"><span class="brand-mark">D</span><span>DISCLOSURE</span></a>
-        <div class="topbar-center" aria-label="Privacy status"><span class="sync-dot"></span><span>Stored on this device</span></div>
-        <button id="top-new-project" class="button button-dark">＋ New project</button>
+        <a class="brand" href="/" aria-label="DISCLOSURE home"><img class="brand-logo" src="/static/disclosure-mark.png" alt=""><span>DISCLOSURE</span></a>
+        <div class="topbar-center" aria-label="Privacy status"><span class="sync-dot"></span><span>Private session</span></div>
+        <div class="topbar-actions"><button id="logout" class="button button-quiet">Sign out</button><button id="top-new-project" class="button button-dark">＋ New project</button></div>
       </header>
       <main>
         <section class="welcome">

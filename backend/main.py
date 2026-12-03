@@ -1,25 +1,60 @@
 from __future__ import annotations
 
 import json
+import hmac
+import logging
 import os
 import sqlite3
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Response
-from fastapi.responses import FileResponse
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from backend.auth import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    SESSION_TTL_SECONDS,
+    active_session,
+    create_session,
+    csrf_matches,
+    generate_token,
+    token_digest,
+)
+from backend.config import DEFAULT_DB, ROOT, load_settings
 
-ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
-DEFAULT_DB = ROOT / "data" / "goals.db"
 STATUSES = ("not_started", "in_progress", "blocked", "completed", "paused", "cancelled")
 DEPENDENCY_KINDS = ("depends_on", "blocks", "related")
+PASSWORD_HASHER = PasswordHasher()
+logger = logging.getLogger("disclosure")
+
+
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        error_type = getattr(record, "error_type", None)
+        if error_type:
+            entry["error_type"] = error_type
+        return json.dumps(entry, separators=(",", ":"))
+
+
+logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()])
+for log_handler in logging.getLogger().handlers:
+    log_handler.setFormatter(JsonLogFormatter())
 
 
 def utc_now() -> str:
@@ -27,13 +62,16 @@ def utc_now() -> str:
 
 
 def db_path() -> Path:
-    return Path(os.environ.get("GOAL_TRACKER_DB", str(DEFAULT_DB))).expanduser()
+    return load_settings().database_path
 
 
 def connect() -> sqlite3.Connection:
     path = db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(descriptor)
     connection = sqlite3.connect(path, timeout=10, factory=ClosingConnection)
+    os.chmod(path, 0o600)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA journal_mode = WAL")
@@ -44,6 +82,7 @@ def initialize_database() -> None:
     with connect() as connection:
         connection.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS nodes (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL CHECK(length(trim(title)) > 0),
@@ -88,28 +127,54 @@ def initialize_database() -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_events_node_created ON events(node_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                csrf_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                client_key_hash TEXT PRIMARY KEY,
+                failures INTEGER NOT NULL,
+                window_started_at INTEGER NOT NULL,
+                blocked_until INTEGER
+            );
+            COMMIT;
             """
         )
+        connection.execute("BEGIN IMMEDIATE")
         columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
         }
         for column in ("canvas_x", "canvas_y"):
             if column not in columns:
                 connection.execute(f"ALTER TABLE nodes ADD COLUMN {column} REAL")
+        connection.execute("COMMIT")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    load_settings(validate=True)
     initialize_database()
     yield
 
 
-app = FastAPI(title="DISCLOSURE — Personal Goal Tracker", version="0.1.0", lifespan=lifespan)
+initial_settings = load_settings()
+app = FastAPI(
+    title="DISCLOSURE — Personal Goal Tracker",
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=None if initial_settings.production else "/docs",
+    redoc_url=None if initial_settings.production else "/redoc",
+    openapi_url=None if initial_settings.production else "/openapi.json",
+)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(initial_settings.allowed_hosts))
 
 
 class NodeCreate(BaseModel):
     title: str = Field(min_length=1, max_length=300)
-    description: str = ""
+    description: str = Field(default="", max_length=5000)
     node_type: str = Field(default="goal", min_length=1, max_length=80)
     parent_id: str | None = None
     position: int | None = None
@@ -121,9 +186,9 @@ class NodeCreate(BaseModel):
     start_date: str | None = None
     due_date: str | None = None
     tags: list[str] = Field(default_factory=list)
-    notes: str = ""
-    attachments: list[dict[str, Any]] = Field(default_factory=list)
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    notes: str = Field(default="", max_length=10000)
+    attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    metadata: dict[str, Any] = Field(default_factory=dict, max_length=100)
     canvas_x: float | None = Field(default=None, ge=0, le=100000)
     canvas_y: float | None = Field(default=None, ge=0, le=100000)
 
@@ -133,12 +198,30 @@ class NodeCreate(BaseModel):
             raise ValueError("title cannot be blank")
         return self
 
+    @field_validator("tags")
+    @classmethod
+    def tags_are_bounded(cls, tags: list[str]) -> list[str]:
+        if len(tags) > 50:
+            raise ValueError("tags cannot contain more than 50 entries")
+        if any(len(tag) > 100 for tag in tags):
+            raise ValueError("each tag cannot exceed 100 characters")
+        return tags
+
+    @model_validator(mode="after")
+    def metadata_and_attachments_are_bounded(self):
+        encoded_metadata = encode(self.metadata)
+        if len(encoded_metadata) > 65536:
+            raise ValueError("metadata cannot exceed 64 KB")
+        if len(encode(self.attachments)) > 65536:
+            raise ValueError("attachments cannot exceed 64 KB")
+        return self
+
 
 class NodeUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str | None = Field(default=None, min_length=1, max_length=300)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
     node_type: str | None = Field(default=None, min_length=1, max_length=80)
     parent_id: str | None = None
     position: int | None = None
@@ -150,9 +233,9 @@ class NodeUpdate(BaseModel):
     start_date: str | None = None
     due_date: str | None = None
     tags: list[str] | None = None
-    notes: str | None = None
-    attachments: list[dict[str, Any]] | None = None
-    metadata: dict[str, Any] | None = None
+    notes: str | None = Field(default=None, max_length=10000)
+    attachments: list[dict[str, Any]] | None = Field(default=None, max_length=100)
+    metadata: dict[str, Any] | None = Field(default=None, max_length=100)
     canvas_x: float | None = Field(default=None, ge=0, le=100000)
     canvas_y: float | None = Field(default=None, ge=0, le=100000)
 
@@ -176,10 +259,32 @@ class NodeUpdate(BaseModel):
                 raise ValueError(f"{field} cannot be null")
         return self
 
+    @field_validator("tags")
+    @classmethod
+    def tags_are_bounded(cls, tags: list[str] | None) -> list[str] | None:
+        if tags is not None:
+            if len(tags) > 50:
+                raise ValueError("tags cannot contain more than 50 entries")
+            if any(len(tag) > 100 for tag in tags):
+                raise ValueError("each tag cannot exceed 100 characters")
+        return tags
+
+    @model_validator(mode="after")
+    def metadata_and_attachments_are_bounded(self):
+        if self.metadata is not None and len(encode(self.metadata)) > 65536:
+            raise ValueError("metadata cannot exceed 64 KB")
+        if self.attachments is not None and len(encode(self.attachments)) > 65536:
+            raise ValueError("attachments cannot exceed 64 KB")
+        return self
+
 
 class DependencyCreate(BaseModel):
     target_id: str
     kind: Literal["depends_on", "blocks", "related"] = "depends_on"
+
+
+class LoginPayload(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -188,6 +293,350 @@ class ClosingConnection(sqlite3.Connection):
             return super().__exit__(exc_type, exc_value, traceback)
         finally:
             self.close()
+
+
+PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/auth/csrf",
+    "/api/auth/session",
+    "/api/auth/login",
+    "/api/auth/logout",
+}
+
+
+def _set_auth_cookies(
+    response: Response,
+    session_token: str,
+    csrf_token: str,
+    secure: bool,
+    max_age: int,
+) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_token,
+        max_age=max_age,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+    )
+    response.set_cookie(
+        CSRF_COOKIE,
+        csrf_token,
+        max_age=max_age,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _delete_auth_cookies(response: Response, secure: bool) -> None:
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=secure, httponly=True, samesite="lax")
+    response.delete_cookie(CSRF_COOKIE, path="/", secure=secure, samesite="lax")
+
+
+def _add_security_headers(response: Response, settings) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "base-uri 'self'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none'; "
+        "form-action 'self'; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "style-src 'self'; "
+        "script-src 'self'; "
+        "connect-src 'self'"
+    )
+    if settings.production:
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
+    return response
+
+
+def _has_valid_csrf(request: Request, session: sqlite3.Row, secret: str) -> bool:
+    cookie_token = request.cookies.get(CSRF_COOKIE)
+    header_token = request.headers.get("X-CSRF-Token")
+    return (
+        csrf_matches(cookie_token, header_token)
+        and hmac.compare_digest(
+            token_digest(cookie_token or "", secret), session["csrf_hash"]
+        )
+    )
+
+
+@app.middleware("http")
+async def protect_private_api(request: Request, call_next):
+    path = request.url.path
+    settings = load_settings()
+    if path.startswith("/api/") and request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > 1024 * 1024:
+                    return _add_security_headers(JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request body too large"},
+                        headers={"Cache-Control": "no-store"},
+                    ), settings)
+            except ValueError:
+                return _add_security_headers(JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid request body length"},
+                    headers={"Cache-Control": "no-store"},
+                ), settings)
+
+        body = await request.body()
+        if len(body) > 1024 * 1024:
+            return _add_security_headers(JSONResponse(
+                status_code=413,
+                content={"detail": "Request body too large"},
+                headers={"Cache-Control": "no-store"},
+            ), settings)
+        request._body = body
+
+        origin = request.headers.get("origin")
+        if origin:
+            normalized_origin = origin.rstrip("/")
+            if normalized_origin not in settings.trusted_origins:
+                return _add_security_headers(JSONResponse(
+                    status_code=403,
+                    content={"detail": "Origin not allowed"},
+                    headers={"Cache-Control": "no-store"},
+                ), settings)
+
+    if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
+        try:
+            with connect() as connection:
+                session = active_session(
+                    connection,
+                    request.cookies.get(SESSION_COOKIE),
+                    settings.session_secret,
+                )
+                if session is None:
+                    response = JSONResponse(
+                        status_code=401, content={"detail": "Authentication required"}
+                    )
+                    _delete_auth_cookies(response, settings.production)
+                    response.headers["Cache-Control"] = "no-store"
+                    return _add_security_headers(response, settings)
+                if request.method not in {"GET", "HEAD", "OPTIONS"} and not _has_valid_csrf(
+                    request, session, settings.session_secret
+                ):
+                    response = JSONResponse(
+                        status_code=403, content={"detail": "CSRF token missing or invalid"}
+                    )
+                    response.headers["Cache-Control"] = "no-store"
+                    return _add_security_headers(response, settings)
+        except sqlite3.Error as exc:
+            logger.error(
+                "Database operation failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            response = JSONResponse(
+                status_code=503, content={"detail": "Database temporarily unavailable"}
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return _add_security_headers(response, settings)
+
+    response = await call_next(request)
+    _add_security_headers(response, settings)
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(sqlite3.Error)
+async def handle_database_error(_: Request, exc: sqlite3.Error) -> JSONResponse:
+    logger.error(
+        "Database operation failed",
+        extra={"error_type": type(exc).__name__},
+    )
+    return JSONResponse(
+        status_code=503, content={"detail": "Database temporarily unavailable"}
+    )
+
+
+def _login_client_key(request: Request, secret: str) -> str:
+    address = request.client.host if request.client is not None else "unknown"
+    return token_digest(address, secret)
+
+
+def _account_login_key(secret: str) -> str:
+    return token_digest("disclosure-single-account", secret)
+
+
+def _login_state_allowed(client_key: str, account_key: str, now: int) -> bool:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for key in (client_key, account_key):
+            previous = connection.execute(
+                "SELECT failures, window_started_at, blocked_until FROM login_attempts WHERE client_key_hash = ?",
+                (key,),
+            ).fetchone()
+            if previous is not None and previous["blocked_until"] is not None:
+                if previous["blocked_until"] > now:
+                    return False
+    return True
+
+
+def _record_failed_login(client_key: str, account_key: str, now: int) -> None:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for key, account_wide in ((client_key, False), (account_key, True)):
+            previous = connection.execute(
+                "SELECT failures, window_started_at, blocked_until FROM login_attempts WHERE client_key_hash = ?",
+                (key,),
+            ).fetchone()
+            if previous is None or now - previous["window_started_at"] >= 3600:
+                failures = 1
+                window_started_at = now
+            else:
+                failures = previous["failures"] + 1
+                window_started_at = previous["window_started_at"]
+
+            if account_wide:
+                if failures >= 40:
+                    blocked_until = now + 3600
+                elif failures >= 20:
+                    blocked_until = now + 1800
+                elif failures >= 10:
+                    blocked_until = now + 900
+                else:
+                    blocked_until = None
+            else:
+                blocked_until = now + 900 if failures >= 5 else None
+
+            connection.execute(
+                """INSERT OR REPLACE INTO login_attempts
+                   (client_key_hash, failures, window_started_at, blocked_until)
+                   VALUES (?, ?, ?, ?)""",
+                (key, failures, window_started_at, blocked_until),
+            )
+
+
+def _reset_login_protection(client_key: str, account_key: str) -> None:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "DELETE FROM login_attempts WHERE client_key_hash IN (?, ?)",
+            (client_key, account_key),
+        )
+
+
+def _set_csrf_cookie(response: Response, token: str, secure: bool, max_age: int) -> None:
+    response.set_cookie(
+        CSRF_COOKIE,
+        token,
+        max_age=max_age,
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+        path="/",
+    )
+
+
+@app.get("/api/auth/csrf")
+def issue_csrf_token(response: Response) -> dict[str, str]:
+    settings = load_settings()
+    token = generate_token()
+    _set_csrf_cookie(response, token, settings.production, SESSION_TTL_SECONDS)
+    return {"csrf_token": token}
+
+
+@app.get("/api/auth/session")
+def read_session(request: Request, response: Response) -> dict[str, Any]:
+    settings = load_settings()
+    with connect() as connection:
+        session = active_session(
+            connection,
+            request.cookies.get(SESSION_COOKIE),
+            settings.session_secret,
+        )
+        if session is None:
+            return {"authenticated": False}
+        csrf_token = request.cookies.get(CSRF_COOKIE)
+        if not csrf_token or not hmac.compare_digest(
+            token_digest(csrf_token, settings.session_secret), session["csrf_hash"]
+        ):
+            csrf_token = generate_token()
+            connection.execute(
+                "UPDATE auth_sessions SET csrf_hash = ? WHERE token_hash = ?",
+                (token_digest(csrf_token, settings.session_secret), session["token_hash"]),
+            )
+        _set_csrf_cookie(response, csrf_token, settings.production, SESSION_TTL_SECONDS)
+        return {"authenticated": True, "csrf_token": csrf_token}
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginPayload, request: Request, response: Response) -> dict[str, bool | str]:
+    settings = load_settings()
+    csrf_cookie = request.cookies.get(CSRF_COOKIE)
+    if not csrf_matches(csrf_cookie, request.headers.get("X-CSRF-Token")):
+        raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
+
+    client_key = _login_client_key(request, settings.session_secret)
+    account_key = _account_login_key(settings.session_secret)
+    now = int(time.time())
+    if not _login_state_allowed(client_key, account_key, now):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many sign-in attempts. Try again later.",
+            headers={"Retry-After": "900"},
+        )
+
+    try:
+        password_valid = PASSWORD_HASHER.verify(settings.password_hash, payload.password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        password_valid = False
+    if not password_valid:
+        _record_failed_login(client_key, account_key, now)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "DELETE FROM login_attempts WHERE client_key_hash IN (?, ?)",
+            (client_key, account_key),
+        )
+        connection.execute("DELETE FROM auth_sessions")
+        connection.execute(
+            "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
+        )
+        session_token, csrf_token, expires_at = create_session(
+            connection, settings.session_secret, now
+        )
+    _set_auth_cookies(
+        response,
+        session_token,
+        csrf_token,
+        settings.production,
+        expires_at - now,
+    )
+    return {"authenticated": True, "csrf_token": csrf_token}
+
+
+@app.post("/api/auth/logout", status_code=204)
+def logout(request: Request, response: Response) -> Response:
+    settings = load_settings()
+    session_token = request.cookies.get(SESSION_COOKIE)
+    with connect() as connection:
+        session = active_session(connection, session_token, settings.session_secret)
+        if session is not None:
+            if not _has_valid_csrf(request, session, settings.session_secret):
+                raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
+            connection.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = ?", (session["token_hash"],)
+            )
+    _delete_auth_cookies(response, settings.production)
+    response.status_code = 204
+    response.body = b""
+    return response
 
 
 def encode(value: Any) -> str:
@@ -321,6 +770,15 @@ def is_descendant(connection: sqlite3.Connection, candidate_id: str, node_id: st
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
+    try:
+        with connect() as connection:
+            connection.execute("SELECT 1").fetchone()
+    except sqlite3.Error as exc:
+        logger.error(
+            "Health check database query failed",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(status_code=503, detail="Database unavailable") from exc
     return {"status": "ok"}
 
 

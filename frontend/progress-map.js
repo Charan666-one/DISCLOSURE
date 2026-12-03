@@ -46,10 +46,34 @@ const world = $("#map-world");
 const panel = $("#detail-panel");
 const nodeDialog = $("#node-dialog");
 let toastTimer;
+let csrfToken = "";
 
 async function request(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = { "Content-Type": "application/json", ...options.headers };
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    headers["X-CSRF-Token"] = csrfToken;
+  }
   const response = await fetch(`${API}${path}`, {
     ...options,
+    credentials: "same-origin",
+    headers,
+  });
+  if (response.status === 401) {
+    showLoginScreen("Your session expired. Sign in again to continue.");
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.detail || `Request failed (${response.status})`);
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+
+async function authRequest(path, options = {}) {
+  const response = await fetch(`${API}${path}`, {
+    ...options,
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...options.headers },
   });
   if (!response.ok) {
@@ -58,6 +82,84 @@ async function request(path, options = {}) {
   }
   if (response.status === 204) return null;
   return response.json();
+}
+
+function showLoginScreen(message = "") {
+  $(".app-shell").classList.add("hidden");
+  $("#login-screen").classList.remove("hidden");
+  $("#login-error").textContent = message;
+  state.roots = [];
+  state.selectedId = null;
+  world.innerHTML = "";
+  panel.innerHTML = "";
+}
+
+function showApplication() {
+  $("#login-screen").classList.add("hidden");
+  $(".app-shell").classList.remove("hidden");
+  $("#login-error").textContent = "";
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  const button = $("#login-submit");
+  const passwordInput = $("#login-password");
+  button.disabled = true;
+  $("#login-error").textContent = "";
+  try {
+    if (!csrfToken) {
+      const csrf = await authRequest("/auth/csrf");
+      csrfToken = csrf.csrf_token;
+    }
+    const session = await authRequest("/auth/login", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+      body: JSON.stringify({ password: passwordInput.value }),
+    });
+    csrfToken = session.csrf_token;
+    passwordInput.value = "";
+    showApplication();
+    await refresh();
+  } catch (error) {
+    $("#login-error").textContent = error.message === "Invalid credentials"
+      ? "Sign-in failed. Check your password and try again."
+      : error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function signOut() {
+  try {
+    await authRequest("/auth/logout", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrfToken },
+    });
+    csrfToken = "";
+    showLoginScreen();
+    const csrf = await authRequest("/auth/csrf");
+    csrfToken = csrf.csrf_token;
+    $("#login-password").focus();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function bootstrapAuthentication() {
+  try {
+    const csrf = await authRequest("/auth/csrf");
+    csrfToken = csrf.csrf_token;
+    const session = await authRequest("/auth/session");
+    if (!session.authenticated) {
+      showLoginScreen();
+      return;
+    }
+    csrfToken = session.csrf_token;
+    showApplication();
+    await refresh();
+  } catch (error) {
+    showLoginScreen("DISCLOSURE is temporarily unavailable. Please try again.");
+  }
 }
 
 function flatten(nodes = state.roots, result = []) {
@@ -135,10 +237,10 @@ function branchFor(node) {
     current = findNode(current.parent_id);
     if (!current) break;
   }
-  if (!current || current.id === state.projectId) return "#718c67";
+  if (!current || current.id === state.projectId) return 0;
   const root = currentProject();
   const index = root?.children.findIndex((child) => child.id === current.id) ?? 0;
-  return branchPalette[Math.max(0, index) % branchPalette.length];
+  return Math.max(0, index) % branchPalette.length;
 }
 
 function svgTitle(title) {
@@ -229,8 +331,8 @@ function buildEdges(root) {
       const startY = source.y + NODE_HEIGHT / 2;
       const endY = target.y + NODE_HEIGHT / 2;
       const bend = Math.max(40, Math.abs(endX - startX) * 0.45);
-      const color = branchFor(child);
-      paths.push(`<path class="containment-edge" d="M ${startX} ${startY} C ${startX + (forward ? bend : -bend)} ${startY}, ${endX - (forward ? bend : -bend)} ${endY}, ${endX} ${endY}" style="--branch-color:${color}" aria-hidden="true"></path>`);
+      const branch = branchFor(child);
+      paths.push(`<path class="containment-edge branch-${branch}" d="M ${startX} ${startY} C ${startX + (forward ? bend : -bend)} ${startY}, ${endX - (forward ? bend : -bend)} ${endY}, ${endX} ${endY}" aria-hidden="true"></path>`);
       visit(child);
     }
   }
@@ -240,7 +342,7 @@ function buildEdges(root) {
 
 function renderMapNode(node) {
   const point = state.layout.get(node.id);
-  const color = branchFor(node);
+  const branch = branchFor(node);
   const isRoot = node.id === state.projectId;
   const children = node.children || [];
   const hasVisibleChildren = getVisibleChildren(node).length > 0;
@@ -251,7 +353,7 @@ function renderMapNode(node) {
   const statusText = statusNames[node.status] || node.status;
   const progress = Math.max(0, Math.min(100, Number(node.progress) || 0));
   const title = svgTitle(node.title);
-  return `<g class="map-node${isRoot ? " project-root" : ""}${selected}${dimmed}${matched && state.query ? " search-match" : ""}" data-node-id="${node.id}" transform="translate(${point.x} ${point.y})" tabindex="0" role="button" aria-label="${escapeHtml(`${node.title}, ${statusText}, ${Math.round(progress)} percent complete`)}" style="--branch-color:${color}">
+  return `<g class="map-node branch-${branch}${isRoot ? " project-root" : ""}${selected}${dimmed}${matched && state.query ? " search-match" : ""}" data-node-id="${node.id}" transform="translate(${point.x} ${point.y})" tabindex="0" role="button" aria-label="${escapeHtml(`${node.title}, ${statusText}, ${Math.round(progress)} percent complete`)}">
     <rect class="map-card" width="${NODE_WIDTH}" height="${NODE_HEIGHT}" rx="12"></rect>
     <rect class="branch-accent" width="5" height="${NODE_HEIGHT}" rx="2"></rect>
     <text class="map-node-kind" x="18" y="23">${escapeHtml(isRoot ? "PROJECT ROOT" : node.node_type.toUpperCase())}</text>
@@ -371,7 +473,7 @@ async function showDetails(id) {
     panel.innerHTML = `<div class="detail-header"><div><p class="detail-type">${escapeHtml(root ? "PROJECT ROOT" : node.node_type)} · PRIORITY ${node.priority}</p><h3 class="detail-title">${escapeHtml(node.title)}</h3></div><div class="detail-actions"><button class="icon-button" id="edit-node" title="Edit block" aria-label="Edit details">✎</button></div></div>
       ${description}
       ${node.notes ? `<div class="detail-notes"><span class="detail-field-label">NOTES</span><p>${escapeHtml(node.notes)}</p></div>` : ""}
-      <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><div class="progress-track"><div class="progress-fill" style="width:${node.progress}%"></div></div><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
+      <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><progress class="detail-progress-bar" value="${Math.round(node.progress)}" max="100" aria-label="Node progress"></progress><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
       <div class="detail-grid"><div><div class="detail-field-label">STATUS</div><select id="status-select" class="detail-status-select">${Object.entries(statusNames).map(([value, name]) => `<option value="${value}" ${node.status === value ? "selected" : ""}>${name}</option>`).join("")}</select></div><div><div class="detail-field-label">START</div><div class="detail-field-value">${node.start_date ? escapeHtml(node.start_date) : "Not set"}</div></div><div><div class="detail-field-label">DEADLINE</div><div class="detail-field-value">${node.due_date ? escapeHtml(node.due_date) : "Not set"}</div></div><div><div class="detail-field-label">TAGS</div><div class="tag-list">${node.tags.length ? node.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="detail-field-value">None</span>'}</div></div></div>
       <section class="detail-section"><div class="detail-section-heading"><h4>PROGRESS BLOCKS · ${children.length}</h4><button id="detail-add-child" class="small-action">＋ Child</button></div>${children.length ? children.map((child) => `<button class="child-link" data-child-id="${child.id}"><span class="child-link-title">${escapeHtml(child.title)}</span><span class="child-link-meta">${Math.round(child.progress)}% · ${statusNames[child.status]}</span></button>`).join("") : '<div class="detail-field-value">No child blocks yet</div>'}</section>
       <section class="detail-section"><div class="detail-section-heading"><h4>SEPARATE DEPENDENCIES</h4><button id="add-dependency" class="small-action">＋ Link</button></div>${dependencies.length ? dependencies.map((dependency) => {const other = findNode(dependency.source_id === id ? dependency.target_id : dependency.source_id);const relation = dependency.kind === "related" ? "Related to" : dependency.kind === "depends_on" ? (dependency.source_id === id ? "Depends on" : "Required by") : (dependency.source_id === id ? "Blocks" : "Blocked by");return `<div class="dependency-item"><span>${relation} · ${escapeHtml(other?.title || "Other block")}</span><button class="danger-button unlink-dependency" data-source="${dependency.source_id}" data-target="${dependency.target_id}" data-kind="${dependency.kind}" aria-label="Remove dependency">×</button></div>`}).join("") : '<div class="detail-field-value">None. Map lines are containment only.</div>'}</section>
@@ -782,6 +884,8 @@ $("#aggregation-toggle").addEventListener("click", async () => {
   await refresh();
 });
 $("#node-form").addEventListener("submit", submitNode);
+$("#login-form").addEventListener("submit", submitLogin);
+$("#logout").addEventListener("click", signOut);
 $("#node-form").elements.placement.addEventListener("change", (event) => {
   const typeInput = $("#node-form").elements.node_type;
   if (event.target.value === "branch") typeInput.value = "branch";
@@ -830,4 +934,4 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-refresh();
+bootstrapAuthentication();

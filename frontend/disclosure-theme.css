@@ -18,24 +18,30 @@ body {
 }
 
 .brand {
-  gap: 12px;
+  gap: 10px;
   color: #f0eee7;
 }
 
-.brand-mark {
-  width: 32px;
-  height: 32px;
-  border: 1px solid #a68b57;
-  border-radius: 10px;
-  background: linear-gradient(145deg, #293a35, #18221f);
-  color: #d7bc82;
-  font: 700 15px Manrope, sans-serif;
-  box-shadow: 0 5px 16px #0004;
+.brand-logo {
+  display: block;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border: 1px solid #3c6068;
+  border-radius: 9px;
+  object-fit: cover;
+  box-shadow: 0 0 18px #25cbbd22;
 }
 
 .brand > span:last-child {
-  font: 700 13px Manrope, sans-serif;
-  letter-spacing: .18em;
+  padding-left: .2em;
+  background: linear-gradient(105deg, #f3f5f7 4%, #75dfd4 58%, #8798f4 100%);
+  background-clip: text;
+  color: transparent;
+  font: 800 13px Manrope, sans-serif;
+  letter-spacing: .2em;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
 }
 
 .topbar-center,
@@ -52,6 +58,71 @@ body {
 .sync-dot {
   background: #a6c29d;
   box-shadow: 0 0 12px #9fbd8b77;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.login-screen {
+  min-height: 100vh;
+  padding: 28px;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(ellipse at 50% 30%, #24332f 0, transparent 48%),
+    #0d1418;
+}
+
+.login-brand {
+  position: absolute;
+  top: 28px;
+  left: max(28px, calc((100vw - 1328px) / 2));
+}
+
+.login-card {
+  width: min(420px, 100%);
+  padding: 34px;
+  border: 1px solid #344348;
+  border-radius: 14px;
+  background: #131d22;
+  box-shadow: 0 24px 80px #0005;
+}
+
+.login-card h1 {
+  margin: 0;
+  color: #f1eee7;
+  font: 600 30px Manrope, sans-serif;
+  letter-spacing: -.8px;
+}
+
+.login-card > p:not(.eyebrow):not(.login-error) {
+  margin: 10px 0 25px;
+  color: #a1aca6;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.login-card .field-label {
+  color: #c1cbc4;
+}
+
+.login-card .field-label input {
+  border-color: #354247;
+  background: #0e171b;
+  color: #f1eee7;
+}
+
+.login-card .button {
+  width: 100%;
+}
+
+.login-error {
+  min-height: 18px;
+  color: #e3a39b;
+  font-size: 11px;
 }
 
 .button-dark {
@@ -540,13 +611,32 @@ dialog::backdrop {
   .stat-label {
     letter-spacing: .07em;
   }
+
+  .topbar-actions {
+    gap: 5px;
+  }
+
+  .topbar-actions .button {
+    padding: 9px;
+    font-size: 10px;
+  }
+
+  .login-card {
+    padding: 25px;
+  }
 }
 
 @media (forced-colors: active) {
-  .brand-mark,
+  .brand-logo,
   .project-map-container,
   .detail-panel,
   dialog {
     border: 1px solid CanvasText;
+  }
+
+  .brand > span:last-child {
+    background: none;
+    color: LinkText;
+    -webkit-text-fill-color: currentColor;
   }
 }

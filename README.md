@@ -1,21 +1,85 @@
 # DISCLOSURE — Personal Goal Tracker
 
-A local-first goal and progress tracker. The tracker is the source of truth; AI/ML and predictive features are intentionally out of scope until the deterministic core is established.
+A private, local-first goal and progress tracker. The tracker is the source of truth; AI/ML and predictive features are intentionally out of scope until the deterministic core is established. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
 
 ## Run locally
 
-Requires Python 3.10+.
+Requires Python 3.10+. From the project directory, run:
+
+```bash
+./run.sh
+```
+
+The launcher creates `.venv` and installs dependencies if needed. On first run, it prompts you to create a sign-in password and saves the password hash and session secret in the ignored, permission-restricted `.env` file. Later runs reuse those settings. Open [http://127.0.0.1:8000](http://127.0.0.1:8000); press **Ctrl+C** in the terminal to stop the app.
+
+### Manual setup
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn backend.main:app --reload
+python3 -m backend.password_hash
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). SQLite data is stored in `data/goals.db` by default. Set `GOAL_TRACKER_DB` to choose another database path. The app does not transmit data or access attachment files; attachment entries are user-managed references.
+Set the complete Argon2id hash printed above and a random session secret as environment variables, then start the app:
+
+```bash
+export APP_ENV=development
+export GOAL_TRACKER_DB="$PWD/data/goals.db"
+export AUTH_PASSWORD_HASH='<paste the complete generated hash here>'
+export SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export ALLOWED_HOSTS='localhost,127.0.0.1,testserver'
+python3 -m uvicorn backend.main:app --reload --reload-dir backend --reload-dir frontend --host 127.0.0.1 --port 8000
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). SQLite data is stored in `data/goals.db` by default. Set `GOAL_TRACKER_DB` to choose another database path. Never commit `.env`, password hashes, session secrets, database files, or backups.
 
 Run tests with `pytest`.
+
+## Environment variables
+
+| Variable | Required | Purpose |
+|---|---:|---|
+| `APP_ENV` | No | `development` or `production`; defaults to development. |
+| `GOAL_TRACKER_DB` | Production | Absolute SQLite path. Railway uses `/data/goals.db`. |
+| `GOAL_TRACKER_BACKUP_DIR` | No | Backup directory; defaults beside the database in `backups/`. |
+| `AUTH_PASSWORD_HASH` | Yes | Argon2id hash produced by `python3 -m backend.password_hash`. |
+| `SESSION_SECRET` | Yes | Random secret of at least 32 bytes, preferably at least 48 bytes. |
+| `ALLOWED_HOSTS` | Production | Comma-separated explicit hostnames; wildcard hosts are rejected. |
+| `TRUSTED_ORIGINS` | Production | Comma-separated exact HTTPS origins, for example `https://disclosure.example.com`; wildcard origins are rejected. |
+
+Production startup validates the password hash, session secret, absolute database path, explicit allowed hosts, and environment name. API documentation is disabled in production. Cookies use `Secure` and `HttpOnly` protections in production.
+
+## Railway deployment
+
+Create a Railway service from `Charan666-one/DISCLOSURE` on the `main` branch:
+
+1. Set build command: `pip install -r requirements.txt`.
+2. Set start command: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`.
+3. Add a persistent volume mounted at `/data`.
+4. Set `GOAL_TRACKER_DB=/data/goals.db`.
+5. Set `APP_ENV=production`, `ALLOWED_HOSTS=<your-public-hostname>`, `TRUSTED_ORIGINS=https://<your-public-hostname>`, `AUTH_PASSWORD_HASH=<Argon2id hash>`, `SESSION_SECRET=<high-entropy secret>`, and `GOAL_TRACKER_BACKUP_DIR=/data/backups`.
+6. Configure the health check path as `/api/health`.
+7. Redeploy. The application listens on Railway's assigned `$PORT`.
+
+Railway environment variables and volume data are both required: neither should be recreated during a redeploy. `.env`, SQLite databases, and backup files must remain out of source control.
+
+## Backup and restoration
+
+Create an online, integrity-validated SQLite backup with the application stopped or running:
+
+```bash
+python3 -m backend.backup create
+python3 -m backend.backup verify /absolute/path/to/disclosure-backup.sqlite3
+```
+
+The backup command uses SQLite's supported backup API and writes to `GOAL_TRACKER_BACKUP_DIR` or a `backups/` directory beside the primary database. Restore only while the application is stopped:
+
+```bash
+python3 -m backend.backup restore /absolute/path/to/disclosure-backup.sqlite3 --confirm
+```
+
+Restore replaces only the configured `GOAL_TRACKER_DB` after validating the source backup. Keep a copy of the backup separately from `/data`, test restoration regularly, and retain Railway volume snapshots in addition to application backups. Never restore or copy a live WAL database file as if it were a standalone database.
 
 ## Technical architecture
 
@@ -31,6 +95,7 @@ Local SQLite database
 - **Persistence:** SQLite, with foreign-key enforcement and transactional hierarchy/dependency changes.
 - **UI:** Static, dependency-free frontend in `frontend/`; project workspaces render their existing node hierarchy as an interactive SVG progress map.
 - **Layout:** A deterministic layered-tree layout positions new nodes; optional per-node canvas coordinates persist user drag positions. No graph-layout package or client-side framework is required.
+- **Authentication:** one configured Argon2id password hash, short-lived server-side sessions, HTTP-only session cookies, an independent CSRF token, and bounded login attempts. Passwords and session secrets never reach frontend JavaScript.
 - **Future modules:** analytics, AI suggestions, ML predictions, and graph analysis should consume tracker history and return recommendations. They must not update authoritative state without user approval.
 - **Local-first boundary:** no authentication, cloud sync, model calls, telemetry, or filesystem attachment reads in this initial version. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
 
@@ -74,6 +139,11 @@ All endpoints are under `/api`; request/response bodies are JSON.
 
 | Method and path | Behavior |
 |---|---|
+| `GET /api/health` | Public database-aware health check. |
+| `GET /api/auth/csrf` | Issue a SameSite CSRF cookie token. |
+| `GET /api/auth/session` | Report whether the current server-side session is authenticated. |
+| `POST /api/auth/login` | Verify the configured Argon2id password and create a session. |
+| `POST /api/auth/logout` | Revoke the current session and delete authentication cookies. |
 | `GET /api/nodes?aggregation=equal\|weighted` | Return the complete nested hierarchy with calculated progress. |
 | `POST /api/nodes` | Create a root or child node. |
 | `GET /api/nodes/{id}` | Read a node and its direct relationships. |

@@ -57,21 +57,22 @@
         <section class="workspace map-workspace">
           <div class="map-column">
             <div class="section-heading">
-              <div><p class="eyebrow">PROJECT PROGRESS MAP</p><h2 id="project-heading">Select a project</h2></div>
+              <div><p class="eyebrow">PROJECT HIERARCHY</p><h2 id="project-heading">Select a project</h2></div>
               <button id="aggregation-toggle" class="text-button" title="Switch progress calculation" aria-pressed="false">Equal weight <span>⌄</span></button>
             </div>
             <div class="map-toolbar">
               <label class="search-box"><span aria-hidden="true">⌕</span><input id="map-search" type="search" placeholder="Find a block in this project" aria-label="Search progress blocks"><kbd>⌘ K</kbd></label>
               <button id="add-block" class="button button-dark" disabled>＋ Add block</button>
-              <button id="expand-all" class="map-tool-button" title="Expand every branch" aria-label="Expand all">↙</button>
-              <button id="collapse-all" class="map-tool-button" title="Collapse every branch" aria-label="Collapse all">↗</button>
+              <button id="expand-all" class="map-tool-button" title="Expand every branch" aria-label="Expand all">Expand all</button>
+              <button id="collapse-all" class="map-tool-button" title="Collapse every branch" aria-label="Collapse all">Collapse all</button>
+              <button id="center-selected" class="map-tool-button" title="Center the selected node" disabled>Center selected</button>
               <button id="auto-layout" class="map-tool-button" title="Reset automatic layout">Auto layout</button>
               <button id="undo-map" class="map-tool-button" title="Undo the latest map change" disabled>Undo</button>
             </div>
-            <div class="canvas-legend"><span><i class="legend-dot root-dot"></i>Project root</span><span><i class="legend-dot branch-dot"></i>Progress block</span><span class="containment-key">Lines show containment, not task dependencies</span><span id="map-result-count" aria-live="polite"></span></div>
+            <div class="canvas-legend"><span><i class="legend-dot root-dot"></i>Project root</span><span><i class="legend-dot branch-dot"></i>Goal, project or task</span><span class="containment-key">Lines show hierarchy; dependencies stay separate</span><span id="map-result-count" aria-live="polite"></span></div>
             <div id="project-map-container" class="project-map-container">
-              <svg id="project-map" class="project-map" role="group" aria-label="Project progress flowchart" tabindex="0">
-                <title id="map-title">Project progress flowchart</title>
+              <svg id="project-map" class="project-map" role="group" aria-label="Vertical project hierarchy" tabindex="0">
+                <title id="map-title">Project hierarchy</title>
                 <g id="map-world"></g>
               </svg>
               <div id="map-empty" class="map-empty hidden">
@@ -86,7 +87,7 @@
                 <button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-level">100%</span><button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit-map" aria-label="Fit map to view">Fit</button>
               </div>
             </div>
-            <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block to reposition it or drop it on another block to create a child. Use the detail panel to reorder siblings.</p>
+            <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block onto another to make it a child, or drag it across its level to reorder siblings. Drag the background to pan.</p>
           </div>
           <aside id="detail-panel" class="detail-panel" aria-live="polite">
             <div class="detail-placeholder"><span class="placeholder-star">✳</span><h3>Your goals, in focus.</h3><p>Select a node to see its details, progress, and history.</p></div>

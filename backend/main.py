@@ -817,6 +817,33 @@ def serialize_node(
     return result
 
 
+def validate_node_hierarchy(connection: sqlite3.Connection) -> None:
+    parent_by_id = {
+        row["id"]: row["parent_id"]
+        for row in connection.execute("SELECT id,parent_id FROM nodes").fetchall()
+    }
+    for node_id, parent_id in parent_by_id.items():
+        if parent_id is not None and parent_id not in parent_by_id:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Stored node hierarchy has a missing parent for node {node_id}",
+            )
+
+    completed: set[str] = set()
+    for node_id in parent_by_id:
+        path: set[str] = set()
+        current_id: str | None = node_id
+        while current_id is not None and current_id not in completed:
+            if current_id in path:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Stored node hierarchy contains a cycle",
+                )
+            path.add(current_id)
+            current_id = parent_by_id[current_id]
+        completed.update(path)
+
+
 def is_descendant(connection: sqlite3.Connection, candidate_id: str, node_id: str) -> bool:
     current_id: str | None = candidate_id
     while current_id is not None:
@@ -846,6 +873,7 @@ def health() -> dict[str, str]:
 @app.get("/api/nodes")
 def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> list[dict[str, Any]]:
     with connect() as connection:
+        validate_node_hierarchy(connection)
         roots = connection.execute(
             "SELECT * FROM nodes WHERE parent_id IS NULL ORDER BY position, created_at, id"
         ).fetchall()

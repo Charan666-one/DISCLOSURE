@@ -159,6 +159,32 @@ def test_move_rejects_parent_cycle(client):
     assert response.json()["detail"].startswith("A node cannot be moved")
 
 
+def test_list_nodes_rejects_orphan_parent_reference(client):
+    node = create_node(client, "Orphaned node")
+    with main.connect() as connection:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute(
+            "UPDATE nodes SET parent_id = ? WHERE id = ?", ("missing-parent", node["id"])
+        )
+
+    response = client.get("/api/nodes")
+    assert response.status_code == 500
+    assert "missing parent" in response.json()["detail"]
+
+
+def test_list_nodes_rejects_corrupt_parent_cycle(client):
+    parent = create_node(client, "Parent")
+    child = create_node(client, "Child", parent_id=parent["id"])
+    with main.connect() as connection:
+        connection.execute(
+            "UPDATE nodes SET parent_id = ? WHERE id = ?", (child["id"], parent["id"])
+        )
+
+    response = client.get("/api/nodes")
+    assert response.status_code == 500
+    assert "contains a cycle" in response.json()["detail"]
+
+
 def test_sibling_order_can_be_changed_and_move_appends(client):
     parent = create_node(client, "Parent")
     first = create_node(client, "First", parent_id=parent["id"])

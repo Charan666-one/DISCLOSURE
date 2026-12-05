@@ -235,3 +235,6 @@ Interaction feedback is inline for load failures, empty projects/search results,
 - **Frontend checks:** Node layout tests cover empty, deep, uneven, large-sibling, collapsed, malformed, and wide trees; browser smoke tests cover selection/details, pan/zoom, branch controls, centering, and responsive positioning.
 - **Integration checks:** API operations against isolated temporary SQLite databases; verify transactions and event persistence.
 - **Future AI/ML evaluation:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.
+
+## The Deployed Project Link is 
+disclosure-production-43e97c22.up.railway.app

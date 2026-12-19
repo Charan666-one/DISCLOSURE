@@ -1,10 +1,12 @@
 """Optional AI assistance, powered by Claude (Anthropic) or Groq.
 
 Design rules (see README "AI and machine learning"):
-* Off unless a provider credential is configured: ANTHROPIC_API_KEY (or
-  ANTHROPIC_AUTH_TOKEN) for Claude, GROQ_API_KEY for Groq.  When both are set,
-  Claude is used unless DISCLOSURE_AI_PROVIDER=groq.  DISCLOSURE_AI=off forces
-  everything off.
+* Off unless a provider key is configured, either in the app (More → AI
+  settings, stored encrypted) or on the server: ANTHROPIC_API_KEY (or
+  ANTHROPIC_AUTH_TOKEN) for Claude, GROQ_API_KEY for Groq.  Keys saved in the
+  app win over environment variables.  When both providers have keys, Claude is
+  used unless the provider is set to Groq.  DISCLOSURE_AI=off on the server
+  forces everything off.
 * The model only *proposes*.  Every response is a draft the user reviews in the
   UI; nothing here writes to the database.
 * Only the text needed for the request is sent (titles, descriptions, dates,
@@ -17,9 +19,10 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import time
 from datetime import date, timedelta
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ValidationError
 
@@ -42,14 +45,61 @@ class AIError(Exception):
 
 
 # ----------------------------------------------------------------- settings
-def _has_credential(provider: str) -> bool:
+# The app registers a loader for settings saved in AI settings (provider, model,
+# API keys).  Saved values win over environment variables; removing one falls
+# back to the environment again.
+_config_loader: Callable[[], dict[str, Any]] | None = None
+
+
+def set_config_loader(loader: Callable[[], dict[str, Any]] | None) -> None:
+    global _config_loader
+    _config_loader = loader
+
+
+def _stored() -> dict[str, Any]:
+    if _config_loader is None:
+        return {}
+    try:
+        return _config_loader()
+    except Exception:  # settings must never break the app; fall back to the environment
+        logger.exception("Could not read saved AI settings")
+        return {}
+
+
+def key_status(stored: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Where each provider's key comes from, without revealing it."""
+    stored = _stored() if stored is None else stored
+    result = {}
+    for provider, info in PROVIDERS.items():
+        saved = stored.get(f"{provider}_api_key")
+        env = bool(os.environ.get(info["key"]) or (provider == "anthropic" and os.environ.get("ANTHROPIC_AUTH_TOKEN")))
+        if isinstance(saved, str):
+            result[provider] = {"configured": True, "source": "app", "hint": f"••••{saved[-4:]}", "unreadable": False}
+        else:
+            result[provider] = {
+                "configured": env,
+                "source": "environment" if env else None,
+                "hint": None,
+                "unreadable": saved is not None,
+            }
+    return result
+
+
+def _api_key(provider: str, stored: dict[str, Any]) -> str | None:
+    saved = stored.get(f"{provider}_api_key")
+    return saved if isinstance(saved, str) else None
+
+
+def _has_credential(provider: str, stored: dict[str, Any]) -> bool:
+    if _api_key(provider, stored):
+        return True
     if provider == "anthropic":
         return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
     return bool(os.environ.get("GROQ_API_KEY"))
 
 
-def _model_for(provider: str) -> str:
-    override = os.environ.get("DISCLOSURE_AI_MODEL", "").strip()
+def _model_for(provider: str, stored: dict[str, Any]) -> str:
+    override = str(stored.get("ai_model") or os.environ.get("DISCLOSURE_AI_MODEL", "")).strip()
     # Ignore a model ID that obviously belongs to the other provider (e.g. after switching keys).
     if override and override.startswith("claude-") == (provider == "anthropic"):
         return override
@@ -57,60 +107,75 @@ def _model_for(provider: str) -> str:
 
 
 def ai_settings() -> dict[str, Any]:
+    stored = _stored()
     switch = os.environ.get("DISCLOSURE_AI", "auto").strip().lower()
-    choice = os.environ.get("DISCLOSURE_AI_PROVIDER", "auto").strip().lower()
+    saved_choice = str(stored.get("ai_provider") or "auto").lower()
+    choice = saved_choice if saved_choice != "auto" else os.environ.get("DISCLOSURE_AI_PROVIDER", "auto").strip().lower()
     if choice in PROVIDERS:
         provider = choice
-    elif _has_credential("anthropic"):
+    elif _has_credential("anthropic", stored):
         provider = "anthropic"
-    elif _has_credential("groq"):
+    elif _has_credential("groq", stored):
         provider = "groq"
+    elif stored.get("anthropic_api_key") is not None or stored.get("groq_api_key") is not None:
+        # A saved key exists but can't be decrypted: point the message at it.
+        provider = "anthropic" if stored.get("anthropic_api_key") is not None else "groq"
     else:
         provider = "anthropic"  # DISCLOSURE_AI=on with credentials from `ant auth login`
     info = PROVIDERS[provider]
     installed = importlib.util.find_spec(info["package"]) is not None
-    enabled = installed and switch not in OFF_VALUES and (_has_credential(provider) or switch == "on")
+    has_key = _has_credential(provider, stored)
+    enabled = (
+        installed and switch not in OFF_VALUES and saved_choice != "off" and (has_key or switch == "on")
+    )
     if enabled:
         reason = None
     elif switch in OFF_VALUES:
-        reason = "Disabled with DISCLOSURE_AI=off"
+        reason = "Disabled on the server with DISCLOSURE_AI=off"
+    elif saved_choice == "off":
+        reason = "Turned off in More → AI settings"
     elif not installed:
         reason = f"Install the {info['package']} package"
+    elif stored.get(f"{provider}_api_key") is not None:
+        reason = f"The saved {info['label']} key can't be read any more; enter it again in More → AI settings"
     elif choice in PROVIDERS:
-        reason = f"Set {info['key']} on the server to enable AI features"
+        reason = f"Add a {info['label']} API key in More → AI settings"
     else:
-        reason = "Set GROQ_API_KEY or ANTHROPIC_API_KEY on the server to enable AI features"
+        reason = "Add a Groq or Anthropic API key in More → AI settings"
     return {
         "enabled": enabled,
         "provider": provider,
         "label": info["label"],
-        "model": _model_for(provider),
+        "model": _model_for(provider, stored),
+        "api_key": _api_key(provider, stored),  # None: let the SDK read its environment variable
         "reason": reason,
     }
 
 
-@lru_cache(maxsize=1)
-def _client():
+@lru_cache(maxsize=4)
+def _client(api_key: str | None = None):
     import anthropic
 
-    return anthropic.Anthropic(timeout=90.0, max_retries=2)
+    return anthropic.Anthropic(api_key=api_key, timeout=90.0, max_retries=2) if api_key else \
+        anthropic.Anthropic(timeout=90.0, max_retries=2)
 
 
-def get_client():
+def get_client(api_key: str | None = None):
     """Indirection so tests can substitute a fake Anthropic client."""
-    return _client()
+    return _client(api_key)
 
 
-@lru_cache(maxsize=1)
-def _groq_client():
+@lru_cache(maxsize=4)
+def _groq_client(api_key: str | None = None):
     import groq
 
-    return groq.Groq(timeout=60.0, max_retries=2)
+    return groq.Groq(api_key=api_key, timeout=60.0, max_retries=2) if api_key else \
+        groq.Groq(timeout=60.0, max_retries=2)
 
 
-def get_groq_client():
+def get_groq_client(api_key: str | None = None):
     """Indirection so tests can substitute a fake Groq client."""
-    return _groq_client()
+    return _groq_client(api_key)
 
 
 def _call(output_type: type[BaseModel], system: str, prompt: str, effort: str) -> BaseModel:
@@ -118,15 +183,17 @@ def _call(output_type: type[BaseModel], system: str, prompt: str, effort: str) -
     if not settings["enabled"]:
         raise AIError(503, settings["reason"])
     if settings["provider"] == "groq":
-        return _call_groq(output_type, system, prompt, effort, settings["model"])
-    return _call_anthropic(output_type, system, prompt, effort, settings["model"])
+        return _call_groq(output_type, system, prompt, effort, settings["model"], settings["api_key"])
+    return _call_anthropic(output_type, system, prompt, effort, settings["model"], settings["api_key"])
 
 
-def _call_anthropic(output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str) -> BaseModel:
+def _call_anthropic(
+    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None
+) -> BaseModel:
     import anthropic
 
     try:
-        response = get_client().beta.messages.parse(
+        response = get_client(api_key).beta.messages.parse(
             model=model,
             max_tokens=16000,
             system=system,
@@ -138,7 +205,7 @@ def _call_anthropic(output_type: type[BaseModel], system: str, prompt: str, effo
             fallbacks="default",
         )
     except anthropic.AuthenticationError as exc:
-        raise AIError(503, "The Anthropic API key was rejected; check ANTHROPIC_API_KEY") from exc
+        raise AIError(503, "The Anthropic API key was rejected; check it in More → AI settings") from exc
     except anthropic.PermissionDeniedError as exc:
         raise AIError(503, "The Anthropic API key cannot use this model") from exc
     except anthropic.RateLimitError as exc:
@@ -184,14 +251,16 @@ def strict_schema(output_type: type[BaseModel]) -> dict[str, Any]:
     return walk(raw)
 
 
-def _call_groq(output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str) -> BaseModel:
+def _call_groq(
+    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None
+) -> BaseModel:
     import groq
 
     options: dict[str, Any] = {}
     if model.startswith("openai/gpt-oss"):
         options["reasoning_effort"] = effort  # low / medium / high on reasoning models
     try:
-        response = get_groq_client().chat.completions.create(
+        response = get_groq_client(api_key).chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             response_format={
@@ -202,7 +271,7 @@ def _call_groq(output_type: type[BaseModel], system: str, prompt: str, effort: s
             **options,
         )
     except groq.AuthenticationError as exc:
-        raise AIError(503, "The Groq API key was rejected; check GROQ_API_KEY") from exc
+        raise AIError(503, "The Groq API key was rejected; check it in More → AI settings") from exc
     except groq.PermissionDeniedError as exc:
         raise AIError(503, "The Groq API key cannot use this model") from exc
     except groq.RateLimitError as exc:
@@ -223,6 +292,23 @@ def _call_groq(output_type: type[BaseModel], system: str, prompt: str, effort: s
         return output_type.model_validate_json(content)
     except ValidationError as exc:
         raise AIError(502, "Groq returned an answer in the wrong format; try again") from exc
+
+
+class ConnectionCheck(BaseModel):
+    reply: str
+
+
+def test_connection() -> dict[str, Any]:
+    """One tiny request to confirm the configured key and model work."""
+    settings = ai_settings()
+    started = time.monotonic()
+    _call(ConnectionCheck, "This is a connection test. Set reply to the word ok.", "Connection test.", effort="low")
+    return {
+        "ok": True,
+        "provider": settings["label"],
+        "model": settings["model"],
+        "latency_ms": round((time.monotonic() - started) * 1000),
+    }
 
 
 def _date_context(today: date) -> str:

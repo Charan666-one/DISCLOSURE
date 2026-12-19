@@ -519,3 +519,42 @@ dialog.wide-dialog {
     margin-left: 0;
   }
 }
+
+/* AI settings */
+.ai-settings-status {
+  margin: 4px 0 16px;
+  padding: 10px 12px;
+  border: 1px solid #2b373c;
+  border-radius: 8px;
+  background: #121b20;
+  color: #b8c2bc;
+  font: 11px var(--mono);
+}
+
+.ai-settings-status.active {
+  border-color: #3d5a45;
+  color: #a9d8a9;
+}
+
+.key-field {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.key-field .field-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.key-field .remove-key {
+  margin-bottom: 14px;
+}
+
+.key-state-app { color: #a9d8a9; }
+.key-state-environment { color: #8fb7c9; }
+.key-state-unreadable { color: #f0b2a9; }
+
+.ai-status.success {
+  color: #a9d8a9;
+}

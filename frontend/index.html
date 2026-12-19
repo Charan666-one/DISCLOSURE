@@ -38,6 +38,7 @@
               <button type="button" role="menuitem" id="open-trash">Recently deleted</button>
               <button type="button" role="menuitem" id="export-data">Export data (JSON)</button>
               <button type="button" role="menuitem" id="import-data">Import data…</button>
+              <button type="button" role="menuitem" id="open-ai-settings">✦ AI settings</button>
               <button type="button" role="menuitem" id="open-shortcuts">Keyboard shortcuts <kbd>?</kbd></button>
               <hr>
               <button type="button" role="menuitem" id="logout">Sign out</button>
@@ -197,6 +198,28 @@
     <dialog id="review-dialog" class="wide-dialog" aria-labelledby="review-title">
       <div class="dialog-header"><div><p class="eyebrow" id="review-eyebrow">✦ WEEKLY REVIEW</p><h2 id="review-title">Your week in review</h2></div><button type="button" class="icon-button" id="close-review" aria-label="Close">×</button></div>
       <div id="review-body" class="review-body"></div>
+    </dialog>
+    <dialog id="ai-settings-dialog" class="wide-dialog" aria-labelledby="ai-settings-title">
+      <form id="ai-settings-form" autocomplete="off">
+        <div class="dialog-header"><div><p class="eyebrow">✦ AI SETTINGS</p><h2 id="ai-settings-title">Your AI assistant</h2></div><button type="button" class="icon-button" id="close-ai-settings" aria-label="Close">×</button></div>
+        <p class="dialog-help">Choose who powers quick add, Break down and Weekly review. Keys are encrypted on your server, are never shown again in full, and take priority over server variables.</p>
+        <div id="ai-settings-status" class="ai-settings-status" aria-live="polite">Loading…</div>
+        <div class="field-row">
+          <label class="field-label">Provider<select name="provider"><option value="auto">Automatic</option><option value="groq">Groq</option><option value="anthropic">Claude (Anthropic)</option><option value="off">Off</option></select></label>
+          <label class="field-label">Model <span class="label-note">optional</span><input name="model" maxlength="200" spellcheck="false" autocapitalize="off" placeholder="Provider default"></label>
+        </div>
+        <div class="key-field">
+          <label class="field-label">Groq API key <span class="label-note" id="groq-key-state"></span><input name="groq_api_key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="500" placeholder="Paste a new key to add or replace it"></label>
+          <button type="button" class="danger-button remove-key hidden" data-provider="groq">Remove</button>
+        </div>
+        <div class="key-field">
+          <label class="field-label">Anthropic API key <span class="label-note" id="anthropic-key-state"></span><input name="anthropic_api_key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="500" placeholder="Paste a new key to add or replace it"></label>
+          <button type="button" class="danger-button remove-key hidden" data-provider="anthropic">Remove</button>
+        </div>
+        <p class="dialog-help">Create keys at console.groq.com (Groq) or console.anthropic.com (Claude). One is enough. With both, Automatic uses Claude.</p>
+        <p id="ai-settings-result" class="ai-status" aria-live="polite"></p>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="test-ai-settings">Save and test</button><button type="submit" class="button button-dark">Save</button></div>
+      </form>
     </dialog>
     <dialog id="trash-dialog" aria-labelledby="trash-title">
       <div class="dialog-header"><div><p class="eyebrow">LAST 30 DAYS</p><h2 id="trash-title">Recently deleted</h2></div><button type="button" class="icon-button" id="close-trash" aria-label="Close">×</button></div>

@@ -1642,6 +1642,148 @@ async function openReview() {
   }
 }
 
+// ------------------------------------------------------------ AI settings
+const aiSettingsForm = $("#ai-settings-form");
+const KEY_FIELDS = { groq: "groq_api_key", anthropic: "anthropic_api_key" };
+let aiSettingsView = null;
+
+function renderAiSettings(view) {
+  aiSettingsView = view;
+  aiSettingsForm.elements.provider.value = view.provider;
+  aiSettingsForm.elements.model.value = view.model;
+  const status = view.status;
+  const box = $("#ai-settings-status");
+  box.classList.toggle("active", status.enabled);
+  box.textContent = status.enabled ? `● Active: ${status.label} · ${status.model}` : `○ AI is off: ${status.reason}`;
+  updateModelPlaceholder();
+  for (const [provider, field] of Object.entries(KEY_FIELDS)) {
+    const info = view.keys[provider];
+    const label = $(`#${provider}-key-state`);
+    let text = "Not set";
+    let kind = "";
+    if (info.source === "app") {
+      text = `Saved in app ${info.hint}`;
+      kind = "app";
+    } else if (info.unreadable) {
+      text = "Saved key can't be read; paste it again";
+      kind = "unreadable";
+    } else if (info.source === "environment") {
+      text = "Set on the server";
+      kind = "environment";
+    }
+    label.textContent = `· ${text}`;
+    label.className = `label-note${kind ? ` key-state-${kind}` : ""}`;
+    aiSettingsForm.elements[field].value = "";
+    aiSettingsForm.querySelector(`.remove-key[data-provider="${provider}"]`)
+      .classList.toggle("hidden", !(info.source === "app" || info.unreadable));
+  }
+}
+
+function updateModelPlaceholder() {
+  if (!aiSettingsView) return;
+  const choice = aiSettingsForm.elements.provider.value;
+  const provider = choice === "groq" || choice === "anthropic" ? choice : aiSettingsView.status.provider;
+  const fallback = aiSettingsView.defaults[provider];
+  aiSettingsForm.elements.model.placeholder = fallback ? `Default: ${fallback}` : "Provider default";
+}
+
+function setAiSettingsResult(message, kind = "") {
+  const result = $("#ai-settings-result");
+  result.textContent = message;
+  result.className = `ai-status${kind ? ` ${kind}` : ""}`;
+}
+
+async function openAiSettings() {
+  closeMenu();
+  setAiSettingsResult("");
+  $("#ai-settings-dialog").showModal();
+  try {
+    renderAiSettings(await request("/settings/ai"));
+  } catch (error) {
+    $("#ai-settings-status").textContent = error.message;
+  }
+}
+
+async function saveAiSettings(changes) {
+  const view = await request("/settings/ai", { method: "PUT", body: JSON.stringify(changes) });
+  renderAiSettings(view);
+  state.ai = {
+    enabled: Boolean(view.status.enabled),
+    reason: view.status.reason,
+    model: view.status.model,
+    label: view.status.label || "AI",
+  };
+  applyAiStatus();
+  return view;
+}
+
+function pendingAiChanges() {
+  const changes = {
+    provider: aiSettingsForm.elements.provider.value,
+    model: aiSettingsForm.elements.model.value.trim(),
+  };
+  for (const field of Object.values(KEY_FIELDS)) {
+    const value = aiSettingsForm.elements[field].value.trim();
+    if (value) changes[field] = value; // empty means "keep the saved key"
+  }
+  return changes;
+}
+
+async function submitAiSettings(event) {
+  event.preventDefault();
+  setAiSettingsResult("Saving…");
+  try {
+    await saveAiSettings(pendingAiChanges());
+    setAiSettingsResult("Saved.", "success");
+    toast("AI settings saved");
+  } catch (error) {
+    setAiSettingsResult(error.message, "error");
+  }
+}
+
+async function testAiSettings() {
+  const button = $("#test-ai-settings");
+  button.disabled = true;
+  setAiSettingsResult("Saving and contacting the provider…");
+  try {
+    const view = await saveAiSettings(pendingAiChanges());
+    if (!view.status.enabled) {
+      setAiSettingsResult(`Saved, but AI is off: ${view.status.reason}`, "error");
+      return;
+    }
+    const result = await request("/settings/ai/test", { method: "POST" });
+    setAiSettingsResult(`✓ Connected to ${result.provider} · ${result.model} in ${result.latency_ms} ms`, "success");
+  } catch (error) {
+    setAiSettingsResult(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function removeAiKey(provider) {
+  const name = provider === "groq" ? "Groq" : "Anthropic";
+  if (!confirm(`Remove the saved ${name} API key from DISCLOSURE?`)) return;
+  try {
+    await saveAiSettings({ [KEY_FIELDS[provider]]: null });
+    setAiSettingsResult(`${name} key removed.`, "success");
+  } catch (error) {
+    setAiSettingsResult(error.message, "error");
+  }
+}
+
+$("#open-ai-settings").addEventListener("click", openAiSettings);
+$("#close-ai-settings").addEventListener("click", () => $("#ai-settings-dialog").close());
+aiSettingsForm.addEventListener("submit", submitAiSettings);
+aiSettingsForm.elements.provider.addEventListener("change", updateModelPlaceholder);
+$("#test-ai-settings").addEventListener("click", testAiSettings);
+aiSettingsForm.addEventListener("click", (event) => {
+  const button = event.target.closest(".remove-key");
+  if (button) removeAiKey(button.dataset.provider);
+});
+$("#ai-settings-dialog").addEventListener("close", () => {
+  for (const field of Object.values(KEY_FIELDS)) aiSettingsForm.elements[field].value = "";
+});
+
 // ------------------------------------------------------------ trash dialog
 async function openTrash() {
   closeMenu();

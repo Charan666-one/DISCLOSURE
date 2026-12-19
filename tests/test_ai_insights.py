@@ -11,7 +11,7 @@ import httpx
 import httpx2
 import pytest
 
-from backend import ai, main
+from backend import ai, app_settings, main
 from backend.insights import InsightEngine, TfidfIndex, parse_quick_add, tokenize
 
 
@@ -186,7 +186,7 @@ def fake_claude(monkeypatch):
 
     def install(**kwargs):
         messages = FakeMessages(**kwargs)
-        monkeypatch.setattr(ai, "get_client", lambda: SimpleNamespace(beta=SimpleNamespace(messages=messages)))
+        monkeypatch.setattr(ai, "get_client", lambda *args: SimpleNamespace(beta=SimpleNamespace(messages=messages)))
         return messages
 
     return install
@@ -199,7 +199,7 @@ def test_ai_is_disabled_without_credentials(client, monkeypatch):
     monkeypatch.delenv("DISCLOSURE_AI_PROVIDER", raising=False)
     status = client.get("/api/ai/status").json()
     assert status["enabled"] is False and status["provider"] is None
-    assert "GROQ_API_KEY" in status["reason"] and "ANTHROPIC_API_KEY" in status["reason"]
+    assert status["reason"] == "Add a Groq or Anthropic API key in More → AI settings"
     node = create_node(client, "Goal")
     assert client.post(f"/api/ai/nodes/{node['id']}/breakdown", json={}).status_code == 503
     parsed = client.post("/api/assist/parse", json={"text": "Buy milk tomorrow #home"}).json()
@@ -295,7 +295,7 @@ def test_ai_refusal_and_auth_errors_are_reported(client, fake_claude):
     fake_claude(error=anthropic.AuthenticationError(
         "bad key", response=httpx2.Response(401, request=request), body=None))
     response = client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={})
-    assert response.status_code == 503 and "ANTHROPIC_API_KEY" in response.json()["detail"]
+    assert response.status_code == 503 and "Anthropic API key was rejected" in response.json()["detail"]
     assert client.post("/api/ai/nodes/missing/breakdown", json={}).status_code == 404
 
 
@@ -351,7 +351,7 @@ def fake_groq(monkeypatch):
 
     def install(**kwargs):
         completions = FakeCompletions(**kwargs)
-        monkeypatch.setattr(ai, "get_groq_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+        monkeypatch.setattr(ai, "get_groq_client", lambda *args: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
         return completions
 
     return install
@@ -363,6 +363,7 @@ def groq_error(cls, status):
 
 
 def test_provider_selection(monkeypatch):
+    monkeypatch.setattr(ai, "_config_loader", None)
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCLOSURE_AI", "DISCLOSURE_AI_PROVIDER", "DISCLOSURE_AI_MODEL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GROQ_API_KEY", "g")
@@ -380,7 +381,7 @@ def test_provider_selection(monkeypatch):
     assert ai.ai_settings()["provider"] == "groq"
     monkeypatch.delenv("GROQ_API_KEY")
     settings = ai.ai_settings()
-    assert not settings["enabled"] and settings["reason"] == "Set GROQ_API_KEY on the server to enable AI features"
+    assert not settings["enabled"] and settings["reason"] == "Add a Groq API key in More → AI settings"
 
 
 def test_strict_schema_inlines_models_and_requires_every_field():
@@ -427,7 +428,7 @@ def test_groq_errors_and_bad_output(client, fake_groq):
     assert "incomplete" in client.post(url, json={}).json()["detail"]
     fake_groq(error=groq_error(groq.AuthenticationError, 401))
     response = client.post(url, json={})
-    assert response.status_code == 503 and "GROQ_API_KEY" in response.json()["detail"]
+    assert response.status_code == 503 and "Groq API key was rejected" in response.json()["detail"]
     fake_groq(error=groq_error(groq.RateLimitError, 429))
     assert client.post(url, json={}).status_code == 429
     body = client.post("/api/assist/parse", json={"text": "Pay rent tomorrow"}).json()
@@ -447,3 +448,90 @@ def test_breakdown_with_groq(client, fake_groq):
     assert proposal["blocks"][0]["priority"] == 5
     assert completions.calls[0]["reasoning_effort"] == "medium"
     assert "vegetarian" in completions.calls[0]["messages"][1]["content"]
+
+
+# ------------------------------------------------------------ AI settings
+GROQ_KEY = "gsk_" + "x" * 40 + "WXYZ"
+ANTHROPIC_KEY = "sk-ant-" + "y" * 40 + "ABCD"
+
+
+@pytest.fixture
+def no_ai_env(monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GROQ_API_KEY", "DISCLOSURE_AI",
+                 "DISCLOSURE_AI_PROVIDER", "DISCLOSURE_AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_ai_settings_save_keys_encrypted_and_never_return_them(client, no_ai_env, monkeypatch):
+    view = client.get("/api/settings/ai").json()
+    assert view["provider"] == "auto" and view["status"]["enabled"] is False
+    assert view["keys"]["groq"] == {"configured": False, "source": None, "hint": None, "unreadable": False}
+    assert view["defaults"]["groq"] == "openai/gpt-oss-120b"
+
+    response = client.put("/api/settings/ai", json={"groq_api_key": f"  {GROQ_KEY} "})
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    view = response.json()
+    assert GROQ_KEY not in response.text
+    assert view["keys"]["groq"] == {"configured": True, "source": "app", "hint": "••••WXYZ", "unreadable": False}
+    assert view["status"]["enabled"] and view["status"]["label"] == "Groq"
+    with main.connect() as connection:
+        stored = connection.execute("SELECT value FROM app_settings WHERE key = 'groq_api_key'").fetchone()["value"]
+    assert GROQ_KEY not in stored and "WXYZ" not in stored
+
+    # The saved key is the one the client is built with.
+    seen = []
+    completions = FakeCompletions(content=json.dumps({"reply": "ok"}))
+    monkeypatch.setattr(ai, "get_groq_client", lambda key=None: seen.append(key) or SimpleNamespace(
+        chat=SimpleNamespace(completions=completions)))
+    result = client.post("/api/settings/ai/test").json()
+    assert result["ok"] and result["provider"] == "Groq" and seen == [GROQ_KEY]
+
+    # Exports and the status endpoint never include it.
+    assert GROQ_KEY not in client.get("/api/export").text
+    assert GROQ_KEY not in client.get("/api/ai/status").text
+
+
+def test_ai_settings_precedence_provider_model_and_removal(client, no_ai_env, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "env-groq-key-value-123456")
+    view = client.get("/api/settings/ai").json()
+    assert view["keys"]["groq"]["source"] == "environment" and view["status"]["label"] == "Groq"
+
+    view = client.put("/api/settings/ai", json={"anthropic_api_key": ANTHROPIC_KEY}).json()
+    assert view["status"]["label"] == "Claude" and view["status"]["model"] == "claude-opus-5-5"
+    view = client.put("/api/settings/ai", json={"provider": "groq", "model": "qwen/qwen3-32b"}).json()
+    assert view["provider"] == "groq" and view["model"] == "qwen/qwen3-32b"
+    assert view["status"]["label"] == "Groq" and view["status"]["model"] == "qwen/qwen3-32b"
+    assert view["keys"]["anthropic"]["source"] == "app"  # untouched fields stay
+
+    view = client.put("/api/settings/ai", json={"provider": "off"}).json()
+    assert view["status"]["enabled"] is False and "Turned off" in view["status"]["reason"]
+    view = client.put("/api/settings/ai", json={"provider": "auto", "model": "", "anthropic_api_key": None}).json()
+    assert view["provider"] == "auto" and view["model"] == ""
+    assert view["keys"]["anthropic"]["configured"] is False and view["status"]["label"] == "Groq"
+
+
+def test_ai_settings_validation_does_not_echo_keys(client, no_ai_env):
+    bad = "short key with spaces"
+    response = client.put("/api/settings/ai", json={"groq_api_key": bad})
+    assert response.status_code == 422 and bad not in response.text
+    assert client.put("/api/settings/ai", json={"provider": "openai"}).status_code == 422
+    assert client.put("/api/settings/ai", json={"model": "bad model; drop"}).status_code == 422
+    assert client.put("/api/settings/ai", json={"unknown": 1}).status_code == 422
+    assert client.post("/api/settings/ai/test").status_code == 503
+
+
+def test_unreadable_saved_key_after_secret_change(client, no_ai_env, monkeypatch):
+    client.put("/api/settings/ai", json={"groq_api_key": GROQ_KEY})
+    with main.connect() as connection:
+        values = app_settings.read_all(connection, "a-completely-different-secret-value-0123456789")
+    assert values["groq_api_key"] is app_settings.UNREADABLE
+    monkeypatch.setattr(ai, "_config_loader", lambda: values)
+    settings = ai.ai_settings()
+    assert settings["enabled"] is False and "can't be read" in settings["reason"]
+    assert ai.key_status(values)["groq"]["unreadable"] is True
+
+
+def test_ai_settings_require_sign_in(client, no_ai_env):
+    client.post("/api/auth/logout")
+    assert client.get("/api/settings/ai").status_code == 401
+    assert client.put("/api/settings/ai", json={"provider": "off"}).status_code in {401, 403}

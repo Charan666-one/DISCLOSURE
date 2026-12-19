@@ -43,12 +43,11 @@ Both use strict structured outputs, so replies always match a JSON schema and re
 | **AI breakdown** | Detail panel “✦ Break down” (<kbd>B</kbd>) | Proposes 3–8 concrete sub-blocks with estimates, avoiding duplicates of existing children. Edit titles, untick what you don't want, then add the rest in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). |
 | **Weekly review** | Insights panel “✦ Weekly review” | A short coaching review from your week's facts: wins, what's stuck, 2–4 focus items picked only from your actual blocks (clickable), one piece of advice and a reflection question. |
 
-**Turning AI on:** set **one** key on the server (Railway: *Variables*; locally: `.env` or your shell):
+**Turning AI on, the easy way:** open **More → ✦ AI settings** in the app, paste a Groq key (console.groq.com) or an Anthropic key (console.anthropic.com), and press **Save and test**. You can switch provider (Automatic, Groq, Claude, Off), set a model, and replace or remove keys there at any time. Keys are encrypted in the database with a key derived from `SESSION_SECRET`, are never sent back to the browser (only the last 4 characters are shown) and are excluded from exports. If `SESSION_SECRET` ever changes, the app asks you to enter saved keys again.
 
-- `GROQ_API_KEY` for Groq (create one at console.groq.com), or
-- `ANTHROPIC_API_KEY` for Claude. On your own computer you can instead sign in with `ant auth login` and set `DISCLOSURE_AI=on`.
+**Or on the server:** set `GROQ_API_KEY` or `ANTHROPIC_API_KEY` (Railway: *Variables*; locally: `.env` or your shell). On your own computer you can instead sign in with `ant auth login` and set `DISCLOSURE_AI=on`. Keys and choices saved in the app take priority over these variables; removing them in the app falls back to the variables.
 
-If both keys are set, Claude is used; set `DISCLOSURE_AI_PROVIDER=groq` to prefer Groq. Without a key, AI buttons are disabled with an explanation and everything else works. `DISCLOSURE_AI=off` turns AI off even with a key, and `DISCLOSURE_AI_MODEL` changes the model (a Claude model ID is ignored while Groq is active, and the other way round). Claude requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
+If both providers have keys, Automatic uses Claude; choose Groq in AI settings (or set `DISCLOSURE_AI_PROVIDER=groq`) to prefer Groq. Without a key, AI buttons are disabled with an explanation and everything else works. `DISCLOSURE_AI=off` on the server turns AI off even with a key (it overrides the in-app setting), and `DISCLOSURE_AI_MODEL` changes the model (a Claude model ID is ignored while Groq is active, and the other way round). Claude requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
 
 **Privacy and cost:** only what a feature needs is sent: block titles, descriptions, statuses, dates and paths (and, for the weekly review, a summary of the week's activity). **Notes are never sent.** Each action is one API request billed to your Groq or Anthropic account; the weekly review and breakdown are the largest, and quick add uses low effort to stay cheap and fast.
 
@@ -274,6 +273,9 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `GET /api/nodes/{id}/insights` | Forecast, duration estimate, similar blocks and suggested tags for one block. |
 | `GET /api/insights/suggest?title=...&description=...&tags=...` | Tag suggestions and similar/duplicate blocks for text being typed. |
 | `POST /api/assist/parse` | Turn one line of text into a draft block (AI provider when enabled, offline rules otherwise). Never saves. |
+| `GET /api/settings/ai` | AI settings: provider, model, where each key comes from (never the key itself) and the active status. |
+| `PUT /api/settings/ai` | Change provider, model or keys. Omitted fields are unchanged; `null` or `""` removes a saved value. |
+| `POST /api/settings/ai/test` | Make one tiny request to confirm the active key and model work. |
 | `GET /api/ai/status` | Whether AI features are enabled, which provider and model, and why not. |
 | `POST /api/ai/nodes/{id}/breakdown` | The AI proposes sub-blocks for a block. Never saves. |
 | `POST /api/ai/review` | The AI writes a weekly review from computed facts. Never saves. |

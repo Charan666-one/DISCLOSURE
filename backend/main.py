@@ -34,7 +34,7 @@ from backend.auth import (
     renew_session,
     token_digest,
 )
-from backend import ai
+from backend import ai, app_settings
 from backend.backup import run_scheduled_backup
 from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
@@ -154,6 +154,11 @@ def initialize_database() -> None:
                 failures INTEGER NOT NULL,
                 window_started_at INTEGER NOT NULL,
                 blocked_until INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             COMMIT;
             """
@@ -1732,6 +1737,81 @@ def suggest_for_text(
     with connect() as connection:
         engine = InsightEngine.load(connection)
     return engine.suggest(f"{title} {title} {description} {' '.join(existing)}", exclude_id, existing)
+
+
+def _load_ai_config() -> dict[str, Any]:
+    with connect() as connection:
+        return app_settings.read_all(connection, load_settings().session_secret)
+
+
+ai.set_config_loader(_load_ai_config)
+MODEL_ID_CHARACTERS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-")
+
+
+def _ai_settings_view() -> dict[str, Any]:
+    stored = _load_ai_config()
+    return {
+        "provider": stored.get("ai_provider") or "auto",
+        "model": stored.get("ai_model") or "",
+        "keys": ai.key_status(stored),
+        "defaults": {name: info["model"] for name, info in ai.PROVIDERS.items()},
+        "status": ai_status(),
+    }
+
+
+@app.get("/api/settings/ai")
+def get_ai_settings() -> JSONResponse:
+    return JSONResponse(_ai_settings_view(), headers={"Cache-Control": "no-store"})
+
+
+class AISettingsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Validated by hand so a rejected key is never echoed back in an error.
+    provider: str | None = None
+    model: str | None = None
+    groq_api_key: str | None = None
+    anthropic_api_key: str | None = None
+
+
+@app.put("/api/settings/ai")
+def update_ai_settings(payload: AISettingsPayload) -> JSONResponse:
+    """Change the AI provider, model or keys. Omitted fields stay as they are; null or "" removes a value."""
+    changes: dict[str, str | None] = {}
+    fields = payload.model_fields_set
+    if "provider" in fields:
+        provider = (payload.provider or "auto").strip().lower()
+        if provider not in {"auto", "groq", "anthropic", "off"}:
+            raise HTTPException(status_code=422, detail="provider must be auto, groq, anthropic or off")
+        changes["ai_provider"] = None if provider == "auto" else provider
+    if "model" in fields:
+        model = (payload.model or "").strip()
+        if len(model) > 200 or not set(model) <= MODEL_ID_CHARACTERS:
+            raise HTTPException(status_code=422, detail="Model IDs may only use letters, digits and . _ : / -")
+        changes["ai_model"] = model or None
+    for name, label in (("groq_api_key", "Groq"), ("anthropic_api_key", "Anthropic")):
+        if name not in fields:
+            continue
+        key = (getattr(payload, name) or "").strip()
+        if key and (len(key) < 20 or len(key) > 500 or not key.isascii() or any(ch.isspace() for ch in key)):
+            raise HTTPException(status_code=422, detail=f"That doesn't look like a {label} API key")
+        changes[name] = key or None
+    if changes:
+        secret = load_settings().session_secret
+        with connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for name, value in changes.items():
+                app_settings.write(connection, secret, name, value)
+            connection.execute("COMMIT")
+    return JSONResponse(_ai_settings_view(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/settings/ai/test")
+def test_ai_settings() -> dict[str, Any]:
+    try:
+        return ai.test_connection()
+    except ai.AIError as exc:
+        raise _ai_failure(exc) from exc
 
 
 @app.get("/api/ai/status")

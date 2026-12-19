@@ -11,6 +11,7 @@
     <link rel="stylesheet" href="/static/progress-map.css">
     <link rel="stylesheet" href="/static/disclosure-theme.css">
     <link rel="stylesheet" href="/static/focus.css">
+    <link rel="stylesheet" href="/static/insights.css">
   </head>
   <body>
     <section id="login-screen" class="login-screen hidden" aria-labelledby="login-title">
@@ -78,11 +79,31 @@
           </div>
         </section>
 
+        <section id="insights-panel" class="insights-panel" aria-labelledby="insights-heading">
+          <div class="focus-header">
+            <div><p class="eyebrow">INSIGHTS · LEARNED FROM YOUR HISTORY</p><h2 id="insights-heading">Where to put your energy</h2></div>
+            <div class="insights-actions">
+              <button id="open-review" class="button button-ai" type="button" title="Claude writes a weekly review from your tracker data">✦ Weekly review</button>
+              <button id="insights-toggle" class="text-button" aria-expanded="true" aria-controls="insights-body">Hide</button>
+            </div>
+          </div>
+          <div id="insights-body" class="insights-grid">
+            <div class="insights-column"><h3>Suggested next <span class="ml-badge" title="Ranked locally by urgency, priority, momentum, dependencies and project risk">ranked</span></h3><ol id="next-actions" class="next-actions"></ol></div>
+            <div class="insights-column"><h3>Project forecasts <span class="ml-badge" title="Projected from your recent completion pace">forecast</span></h3><ul id="project-forecasts" class="forecast-list"></ul></div>
+            <div class="insights-column"><h3>Your patterns</h3><div id="patterns" class="patterns"></div></div>
+          </div>
+        </section>
+
         <section class="project-toolbar" aria-label="Project workspace">
           <label class="project-select-label" for="project-select">PROJECT</label>
           <select id="project-select" aria-label="Choose a project"></select>
           <button id="new-project" class="button button-quiet">＋ New project</button>
           <span id="project-summary" class="project-summary"></span>
+          <form id="quick-add-form" class="quick-add" autocomplete="off">
+            <span class="quick-add-icon" aria-hidden="true">✦</span>
+            <input id="quick-add-input" name="text" maxlength="1000" placeholder="Quick add: “Draft intro by friday #writing !high”" aria-label="Quick add a block in plain language">
+            <kbd>Q</kbd>
+          </form>
         </section>
         <section class="workspace map-workspace">
           <div class="map-column">
@@ -143,6 +164,7 @@
         <div class="field-row"><label class="field-label">Type<input name="node_type" value="goal" maxlength="80"></label><label class="field-label">Priority<select name="priority"><option value="1">1 · Low</option><option value="2">2</option><option value="3" selected>3 · Normal</option><option value="4">4</option><option value="5">5 · High</option></select></label></div>
         <div class="field-row"><label class="field-label">Start date<input type="date" name="start_date"></label><label class="field-label">Due date<input type="date" name="due_date"></label></div>
         <label class="field-label">Tags <span class="label-note">comma separated</span><input name="tags" placeholder="career, learning"></label>
+        <div id="dialog-suggestions" class="dialog-suggestions" aria-live="polite"></div>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dialog">Cancel</button><button type="submit" class="button button-dark">Save node</button></div>
       </form>
     </dialog>
@@ -162,6 +184,19 @@
         <p class="dialog-help">Dependencies are separate from parent/child structure. Prerequisite cycles are prevented.</p>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dependency-dialog">Cancel</button><button type="submit" class="button button-dark">Add relationship</button></div>
       </form>
+    </dialog>
+    <dialog id="breakdown-dialog" class="wide-dialog" aria-labelledby="breakdown-title">
+      <form id="breakdown-form" method="dialog">
+        <div class="dialog-header"><div><p class="eyebrow">✦ AI BREAKDOWN · CLAUDE</p><h2 id="breakdown-title">Break this goal down</h2></div><button type="button" class="icon-button" id="close-breakdown" aria-label="Close">×</button></div>
+        <p class="dialog-help">Claude proposes sub-blocks from this block's title, description and existing children. Nothing is saved until you choose. Notes are never sent.</p>
+        <label class="field-label">Guidance <span class="label-note">optional</span><input name="guidance" maxlength="1000" placeholder="e.g. I'm a beginner, I have 5 hours a week"></label>
+        <div id="breakdown-result" class="breakdown-result"></div>
+        <div class="dialog-actions"><button type="button" class="button button-quiet" id="generate-breakdown">Generate proposal</button><button type="submit" class="button button-dark" id="accept-breakdown" disabled>Add selected</button></div>
+      </form>
+    </dialog>
+    <dialog id="review-dialog" class="wide-dialog" aria-labelledby="review-title">
+      <div class="dialog-header"><div><p class="eyebrow">✦ WEEKLY REVIEW · CLAUDE</p><h2 id="review-title">Your week in review</h2></div><button type="button" class="icon-button" id="close-review" aria-label="Close">×</button></div>
+      <div id="review-body" class="review-body"></div>
     </dialog>
     <dialog id="trash-dialog" aria-labelledby="trash-title">
       <div class="dialog-header"><div><p class="eyebrow">LAST 30 DAYS</p><h2 id="trash-title">Recently deleted</h2></div><button type="button" class="icon-button" id="close-trash" aria-label="Close">×</button></div>
@@ -183,6 +218,8 @@
         <dt><kbd>F</kbd></dt><dd>Fit the map to the screen</dd>
         <dt><kbd>.</kbd></dt><dd>Center the selected block</dd>
         <dt><kbd>Ctrl Z</kbd></dt><dd>Undo the last change (including deletes)</dd>
+        <dt><kbd>Q</kbd></dt><dd>Quick add in plain language</dd>
+        <dt><kbd>B</kbd></dt><dd>Break the selected block down with AI</dd>
         <dt><kbd>?</kbd></dt><dd>Show this help</dd>
       </dl>
     </dialog>

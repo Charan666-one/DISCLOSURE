@@ -9,6 +9,18 @@ const MAP_MARGIN = 64;
 const PROJECT_PREFERENCE_KEY = "disclosure-project";
 const AGGREGATION_PREFERENCE_KEY = "disclosure-aggregation";
 const FOCUS_COLLAPSED_KEY = "disclosure-focus-collapsed";
+const INSIGHTS_COLLAPSED_KEY = "disclosure-insights-collapsed";
+const SUGGEST_DEBOUNCE_MS = 350;
+const RISK_LABELS = {
+  on_track: "On track",
+  at_risk: "At risk",
+  off_track: "Off track",
+  overdue: "Overdue",
+  done: "Done",
+  cancelled: "Cancelled",
+  no_deadline: "No deadline",
+  unknown: "Not enough data",
+};
 const SEARCH_DEBOUNCE_MS = 120;
 const DETAILS_DEBOUNCE_MS = 70;
 const FOCUS_GROUPS = ["overdue", "due_soon", "in_progress", "blocked"];
@@ -52,6 +64,9 @@ const state = {
   gesture: null,
   undoStack: [],
   agenda: null,
+  insights: null,
+  ai: { enabled: false, reason: "Checking AI availability…" },
+  breakdown: null,
 };
 const $ = (selector) => document.querySelector(selector);
 const svg = $("#project-map");
@@ -63,6 +78,8 @@ let csrfToken = "";
 let searchTimer;
 let detailsTimer;
 let detailsRequest = 0;
+let suggestTimer;
+let suggestRequest = 0;
 
 function errorMessage(body, status) {
   const detail = body?.detail;
@@ -126,6 +143,7 @@ function showApplication() {
   $("#login-screen").classList.add("hidden");
   $(".app-shell").classList.remove("hidden");
   $("#login-error").textContent = "";
+  loadAiStatus();
 }
 
 async function submitLogin(event) {
@@ -522,6 +540,7 @@ function render() {
   renderProjects();
   renderOverview();
   renderFocus();
+  renderInsights();
   renderMap();
   $("#center-selected").disabled = !state.selectedId;
   const aggregationButton = $("#aggregation-toggle");
@@ -539,6 +558,7 @@ async function refresh() {
     const [roots] = await Promise.all([
       request(`/nodes?aggregation=${state.aggregation}`),
       loadAgenda(),
+      loadInsights(),
     ]);
     state.roots = roots;
     if (!Array.isArray(state.roots)) throw new Error("The project list returned an invalid hierarchy.");
@@ -656,9 +676,10 @@ function prettyEvent(event) {
 async function showDetails(id) {
   const token = ++detailsRequest;
   try {
-    const [node, history] = await Promise.all([
+    const [node, history, insights] = await Promise.all([
       request(`/nodes/${id}?aggregation=${state.aggregation}`),
       request(`/nodes/${id}/history`),
+      request(`/nodes/${id}/insights?${todayParams()}`).catch(() => null),
     ]);
     if (token !== detailsRequest) return; // a newer selection superseded this one
     const children = findNode(id)?.children || [];
@@ -673,10 +694,11 @@ async function showDetails(id) {
       ${description}
       <div class="quick-actions">${node.status === "completed"
         ? '<button id="quick-complete" class="button button-quiet" title="Reopen (C)">↺ Reopen</button>'
-        : '<button id="quick-complete" class="button button-complete" title="Mark complete (C)">✓ Mark complete</button>'}${node.status !== "in_progress" && node.status !== "completed" ? '<button id="quick-start" class="button button-quiet">▶ Start</button>' : ""}</div>
+        : '<button id="quick-complete" class="button button-complete" title="Mark complete (C)">✓ Mark complete</button>'}${node.status !== "in_progress" && node.status !== "completed" ? '<button id="quick-start" class="button button-quiet">▶ Start</button>' : ""}<button id="ai-breakdown" class="button button-ai" type="button">✦ Break down</button></div>
       ${node.notes ? `<div class="detail-notes"><span class="detail-field-label">NOTES</span><p>${escapeHtml(node.notes)}</p></div>` : ""}
       <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><progress class="detail-progress-bar" value="${Math.round(node.progress)}" max="100" aria-label="Node progress"></progress><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
       <div class="detail-grid"><div><div class="detail-field-label">STATUS</div><select id="status-select" class="detail-status-select">${Object.entries(statusNames).map(([value, name]) => `<option value="${value}" ${node.status === value ? "selected" : ""}>${name}</option>`).join("")}</select></div><div><div class="detail-field-label">START</div><div class="detail-field-value">${node.start_date ? escapeHtml(node.start_date) : "Not set"}</div></div><div><div class="detail-field-label">DEADLINE</div><div class="detail-field-value">${node.due_date ? escapeHtml(node.due_date) : "Not set"}</div></div><div><div class="detail-field-label">TAGS</div><div class="tag-list">${node.tags.length ? node.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="detail-field-value">None</span>'}</div></div></div>
+      ${insightsSection(insights)}
       <section class="detail-section"><div class="detail-section-heading"><h4>PROGRESS BLOCKS · ${children.length}</h4><button id="detail-add-child" class="small-action">＋ Child</button></div>${children.length ? children.map((child) => `<button class="child-link" data-child-id="${child.id}"><span class="child-link-title">${escapeHtml(child.title)}</span><span class="child-link-meta">${Math.round(child.progress)}% · ${statusNames[child.status]}</span></button>`).join("") : '<div class="detail-field-value">No child blocks yet</div>'}</section>
       <section class="detail-section"><div class="detail-section-heading"><h4>SEPARATE DEPENDENCIES</h4><button id="add-dependency" class="small-action">＋ Link</button></div>${dependencies.length ? dependencies.map((dependency) => {const other = findNode(dependency.source_id === id ? dependency.target_id : dependency.source_id);const relation = dependency.kind === "related" ? "Related to" : dependency.kind === "depends_on" ? (dependency.source_id === id ? "Depends on" : "Required by") : (dependency.source_id === id ? "Blocks" : "Blocked by");return `<div class="dependency-item"><span>${relation} · ${escapeHtml(other?.title || "Other block")}</span><button class="danger-button unlink-dependency" data-source="${dependency.source_id}" data-target="${dependency.target_id}" data-kind="${dependency.kind}" aria-label="Remove dependency">×</button></div>`}).join("") : '<div class="detail-field-value">None. Map lines are containment only.</div>'}</section>
       <section class="detail-section"><div class="detail-section-heading"><h4>ACTIVITY · ${history.length}</h4></div><div class="history-list">${history.slice(0, 6).map((event) => `<div class="history-item"><div class="history-name">${escapeHtml(prettyEvent(event))}</div><div class="history-time">${new Date(event.created_at).toLocaleString()}</div></div>`).join("") || '<div class="detail-field-value">No activity yet</div>'}</div></section>
@@ -735,6 +757,9 @@ async function showDetails(id) {
       }
     }));
     panel.querySelectorAll(".child-link").forEach((button) => button.addEventListener("click", () => selectNode(button.dataset.childId)));
+    panel.querySelectorAll(".similar-link").forEach((button) => button.addEventListener("click", () => openNode(button.dataset.projectId, button.dataset.nodeId)));
+    $("#ai-breakdown").addEventListener("click", () => openBreakdown(id));
+    applyAiStatus();
   } catch (error) {
     toast(error.message);
   }
@@ -765,9 +790,13 @@ async function updateNode(changes, nodeId = state.selectedId, undoable = true) {
   }
 }
 
-function openNodeDialog({ mode = "block", node = null, anchorId = state.selectedId, placement = "child" } = {}) {
+function openNodeDialog({ mode = "block", node = null, anchorId = state.selectedId, placement = "child", draft = null } = {}) {
   const form = $("#node-form");
   form.reset();
+  clearTimeout(suggestTimer);
+  suggestRequest += 1;
+  $("#dialog-suggestions").innerHTML = "";
+  node = node || draft;
   form.elements.id.value = node?.id || "";
   form.elements.title.value = node?.title || "";
   form.elements.description.value = node?.description || "";
@@ -780,6 +809,7 @@ function openNodeDialog({ mode = "block", node = null, anchorId = state.selected
   form.elements.placement.value = placement;
   form.dataset.mode = mode;
   form.dataset.anchorId = anchorId || "";
+  form.dataset.status = draft?.status && draft.status !== "not_started" ? draft.status : "";
   const isEditing = mode === "edit";
   $("#placement-field").classList.toggle("hidden", mode !== "block");
   const siblingOption = form.elements.placement.querySelector('option[value="sibling"]');
@@ -790,6 +820,7 @@ function openNodeDialog({ mode = "block", node = null, anchorId = state.selected
   form.querySelector('button[type="submit"]').textContent = isEditing ? "Save changes" : "Create block";
   nodeDialog.showModal();
   form.elements.title.focus();
+  if (draft) scheduleSuggestions();
 }
 
 async function submitNode(event) {
@@ -832,9 +863,10 @@ async function submitNode(event) {
           parentId = anchor.id;
         }
       }
+      const status = form.dataset.status ? { status: form.dataset.status } : {};
       const created = await request("/nodes", {
         method: "POST",
-        body: JSON.stringify({ ...body, parent_id: parentId, position }),
+        body: JSON.stringify({ ...body, ...status, parent_id: parentId, position }),
       });
       recordUndo({ kind: "delete", id: created.id });
       state.fitPending = true;
@@ -873,6 +905,12 @@ async function undoLatest() {
       } else {
         state.selectedId = state.projectId;
       }
+    } else if (action.kind === "delete-many") {
+      const existing = action.ids.filter((id) => findNode(id));
+      const withChildren = existing.filter((id) => findNode(id).children?.length);
+      if (withChildren.length && !confirm(`Undo and delete ${existing.length} added blocks, including their child blocks?`)) return;
+      for (const id of existing) await request(`/nodes/${id}`, { method: "DELETE" });
+      if (existing.includes(state.selectedId)) state.selectedId = state.projectId;
     } else if (action.kind === "restore") {
       const restored = await request(`/trash/${action.eventId}/restore`, { method: "POST" });
       state.projectId = restored.project_id;
@@ -1259,6 +1297,8 @@ document.addEventListener("keydown", (event) => {
     c: () => hasSelection && toggleComplete(),
     f: () => fitMap(),
     ".": () => centerSelectedNode(),
+    q: () => { $("#quick-add-input").focus(); },
+    b: () => hasSelection && openBreakdown(),
     "[": () => switchProject(-1),
     "]": () => switchProject(1),
     Delete: () => hasSelection && $("#delete-node")?.click(),
@@ -1273,6 +1313,331 @@ document.addEventListener("keydown", (event) => {
     navigateSelection(key);
   }
 });
+
+// ------------------------------------------------------------ insights (local ML)
+function todayParams(extra = {}) {
+  return new URLSearchParams({
+    today: localToday(),
+    tz_offset: String(new Date().getTimezoneOffset()),
+    aggregation: state.aggregation,
+    ...extra,
+  });
+}
+
+async function loadInsights() {
+  try {
+    state.insights = await request(`/insights?${todayParams()}`);
+  } catch {
+    state.insights = null;
+  }
+}
+
+function formatDays(days) {
+  if (days === null || days === undefined) return "—";
+  if (days < 1) return "under a day";
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+
+function riskBadge(risk) {
+  return `<span class="risk risk-${escapeHtml(risk)}">${escapeHtml(RISK_LABELS[risk] || risk)}</span>`;
+}
+
+function shortDate(iso) {
+  if (!iso) return "";
+  const [year, month, day] = iso.split("-").map(Number);
+  return new Date(year, month - 1, day).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function sparkline(weeks) {
+  const width = 220;
+  const height = 54;
+  const barGap = 4;
+  const barWidth = (width - barGap * (weeks.length - 1)) / weeks.length;
+  const peak = Math.max(1, ...weeks.map((week) => week.completed));
+  const bars = weeks.map((week, index) => {
+    const barHeight = Math.max(2, (week.completed / peak) * (height - 16));
+    const x = index * (barWidth + barGap);
+    const y = height - 12 - barHeight;
+    const current = index === weeks.length - 1 ? ' class="current"' : "";
+    return `<rect${current} x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${barHeight.toFixed(1)}" rx="2"><title>Week of ${escapeHtml(shortDate(week.week_start))}: ${week.completed} completed</title></rect>`;
+  }).join("");
+  return `<svg class="sparkline" viewBox="0 0 ${width} ${height}" role="img" aria-label="Blocks completed per week, last 8 weeks">${bars}<text x="0" y="${height - 1}">8 wks ago</text><text x="${width}" y="${height - 1}" text-anchor="end">this week</text></svg>`;
+}
+
+function renderInsights() {
+  const insights = state.insights;
+  const actions = insights?.next_actions || [];
+  $("#next-actions").innerHTML = actions.length
+    ? actions.map((item, index) => `<li><button type="button" class="next-action" data-project-id="${escapeHtml(item.project_id)}" data-node-id="${escapeHtml(item.id)}"><span class="next-action-rank">${index + 1}</span><span><span class="next-action-title">${escapeHtml(item.title)}</span><span class="next-action-project">${escapeHtml(item.project_title)}${item.due_date ? ` · due ${escapeHtml(relativeDue(item.due_date))}` : ""}</span><span class="reason-list">${item.reasons.map((reason) => `<span class="reason">${escapeHtml(reason)}</span>`).join("")}</span></span></button></li>`).join("")
+    : `<li class="insights-empty">${insights ? "No open, unblocked blocks. Add a block, or unblock one, to get suggestions." : "Insights are unavailable right now."}</li>`;
+
+  const forecasts = (insights?.project_forecasts || []).filter((item) => item.risk !== "cancelled");
+  $("#project-forecasts").innerHTML = forecasts.length
+    ? forecasts.map((item) => {
+      const progress = Math.round(item.progress);
+      const parts = [`${progress}%`];
+      if (item.risk !== "done") {
+        if (item.eta) parts.push(`ETA ${shortDate(item.eta)}`);
+        if (item.due_date) parts.push(`due ${shortDate(item.due_date)}`);
+        if (item.velocity_per_week) parts.push(`${item.velocity_per_week}%/wk`);
+      }
+      const tip = item.method ? `Method: ${item.method}. Confidence: ${item.confidence}.` : "Complete a few blocks to unlock a forecast.";
+      return `<li><button type="button" class="forecast" data-project-id="${escapeHtml(item.node_id)}" data-node-id="${escapeHtml(item.node_id)}" title="${escapeHtml(tip)}"><span class="forecast-top"><span>${escapeHtml(item.title)}</span>${riskBadge(item.risk)}</span><progress value="${progress}" max="100" aria-label="${escapeHtml(item.title)} progress"></progress><span class="forecast-meta">${escapeHtml(parts.join(" · "))}</span></button></li>`;
+    }).join("")
+    : '<li class="insights-empty">Create a project to see forecasts.</li>';
+
+  const patterns = insights?.patterns;
+  if (!patterns) {
+    $("#patterns").innerHTML = '<p class="insights-empty">No pattern data yet.</p>';
+    return;
+  }
+  const quality = insights.model?.duration;
+  const rows = [
+    ["Best day", patterns.best_weekday || "—"],
+    ["On time", patterns.on_time_rate === null ? "—" : `${Math.round(patterns.on_time_rate * 100)}% of ${patterns.on_time_sample}`],
+    ["Typical block", formatDays(patterns.median_days_to_complete)],
+    ["Stale in progress", String(patterns.stale.length)],
+  ];
+  let note = "";
+  if (quality?.knn_mae_days !== undefined) {
+    note = `Duration model: off by ±${quality.knn_mae_days}d on average vs ±${quality.baseline_mae_days}d for a simple median (${quality.status}).`;
+  } else if (quality?.status) {
+    note = `Duration model is ${quality.status}.`;
+  }
+  $("#patterns").innerHTML = `${sparkline(patterns.weekly_completions)}${rows.map(([label, value]) => `<div class="pattern-row"><span>${escapeHtml(label)}</span><span>${escapeHtml(value)}</span></div>`).join("")}${note ? `<p class="pattern-note">${escapeHtml(note)}</p>` : ""}`;
+}
+
+function setInsightsCollapsed(collapsed) {
+  $("#insights-panel").classList.toggle("collapsed", collapsed);
+  $("#insights-toggle").textContent = collapsed ? "Show" : "Hide";
+  $("#insights-toggle").setAttribute("aria-expanded", String(!collapsed));
+  localStorage.setItem(INSIGHTS_COLLAPSED_KEY, collapsed ? "1" : "0");
+}
+
+function insightsSection(info) {
+  if (!info) return "";
+  const forecast = info.forecast;
+  const lines = [];
+  if (forecast && !["done", "cancelled"].includes(forecast.risk)) {
+    lines.push(["Forecast", riskBadge(forecast.risk), true]);
+    if (forecast.eta) lines.push(["Projected finish", escapeHtml(shortDate(forecast.eta))]);
+    if (forecast.velocity_per_week) lines.push(["Recent pace", `${forecast.velocity_per_week}% / week`]);
+  }
+  if (info.duration_estimate) {
+    lines.push(["Typical duration", formatDays(info.duration_estimate.days)]);
+  }
+  const similar = info.similar || [];
+  if (!lines.length && !similar.length) return "";
+  const method = info.duration_estimate
+    ? `Duration from ${info.duration_estimate.based_on} ${escapeHtml(info.duration_estimate.method)}.`
+    : forecast?.method ? `Forecast from ${escapeHtml(forecast.method)}.` : "";
+  return `<section class="detail-section"><div class="detail-section-heading"><h4>INSIGHTS <span class="ml-badge">learned</span></h4></div><div class="insight-block">${lines.map(([label, value]) => `<div class="insight-line"><span>${label}</span><span>${value}</span></div>`).join("")}${method ? `<div class="pattern-note">${method}</div>` : ""}${similar.length ? `<div class="detail-field-label">SIMILAR BLOCKS</div>${similar.slice(0, 3).map((item) => `<button type="button" class="similar-link" data-project-id="${escapeHtml(item.project_id)}" data-node-id="${escapeHtml(item.id)}">${escapeHtml(item.title)} <span class="child-link-meta">· ${escapeHtml(statusNames[item.status] || item.status)}</span>${item.possible_duplicate ? ' <span class="duplicate-flag">possible duplicate</span>' : ""}</button>`).join("")}` : ""}</div></section>`;
+}
+
+// ------------------------------------------------------------ AI assistance (Claude)
+async function loadAiStatus() {
+  try {
+    const status = await request("/ai/status");
+    state.ai = { enabled: Boolean(status.enabled), reason: status.reason, model: status.model };
+  } catch {
+    state.ai = { enabled: false, reason: "Could not check AI availability." };
+  }
+  applyAiStatus();
+}
+
+function applyAiStatus() {
+  const enabled = state.ai.enabled;
+  const tip = enabled ? "" : ` (unavailable: ${state.ai.reason || "AI is off"})`;
+  const review = $("#open-review");
+  review.disabled = !enabled;
+  review.title = `Claude writes a weekly review from your tracker data${tip}`;
+  const breakdown = $("#ai-breakdown");
+  if (breakdown) {
+    breakdown.disabled = !enabled;
+    breakdown.title = `Claude proposes sub-blocks (B)${tip}`;
+  }
+  $("#quick-add-input").title = enabled
+    ? "Type a block in plain language and press Enter. Claude fills in the details; you review before saving."
+    : "Type a block in plain language and press Enter. Parsed offline (dates like 'friday', 'in 3 days', #tags, !high).";
+}
+
+async function submitQuickAdd(event) {
+  event.preventDefault();
+  const form = $("#quick-add-form");
+  const input = $("#quick-add-input");
+  const text = input.value.trim();
+  if (!text) return;
+  if (!state.projectId) {
+    toast("Create a project first");
+    return;
+  }
+  form.classList.add("busy");
+  input.disabled = true;
+  try {
+    const result = await request("/assist/parse", {
+      method: "POST",
+      body: JSON.stringify({ text, project_id: state.projectId, today: localToday(), use_ai: state.ai.enabled }),
+    });
+    const draft = result.draft;
+    const anchorId = (draft.parent_id && findNode(draft.parent_id) ? draft.parent_id : null)
+      || state.selectedId || state.projectId;
+    input.value = "";
+    openNodeDialog({ mode: "block", anchorId, placement: "child", draft });
+    const where = findNode(anchorId)?.title;
+    $("#dialog-eyebrow").textContent = result.source === "claude" ? "✦ DRAFTED BY CLAUDE · REVIEW AND SAVE" : "QUICK ADD · REVIEW AND SAVE";
+    if (result.notice) toast(result.notice);
+    else if (where) toast(`Will be added under “${where}”`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    form.classList.remove("busy");
+    input.disabled = false;
+  }
+}
+
+function scheduleSuggestions() {
+  clearTimeout(suggestTimer);
+  suggestTimer = setTimeout(loadSuggestions, SUGGEST_DEBOUNCE_MS);
+}
+
+async function loadSuggestions() {
+  const form = $("#node-form");
+  const box = $("#dialog-suggestions");
+  const title = form.elements.title.value.trim();
+  const description = form.elements.description.value.trim();
+  const token = ++suggestRequest;
+  if (title.length < 3 && description.length < 3) {
+    box.innerHTML = "";
+    return;
+  }
+  const params = new URLSearchParams({ title, description: description.slice(0, 2000), tags: form.elements.tags.value });
+  if (form.elements.id.value) params.set("exclude_id", form.elements.id.value);
+  try {
+    const result = await request(`/insights/suggest?${params}`);
+    if (token !== suggestRequest || !nodeDialog.open) return;
+    const duplicate = result.similar.find((item) => item.possible_duplicate);
+    box.innerHTML = `${result.tags.length ? `<span>Suggested tags:</span>${result.tags.map((tag) => `<button type="button" class="suggest-chip" data-tag="${escapeHtml(tag)}">＋ ${escapeHtml(tag)}</button>`).join("")}` : ""}${duplicate ? `<span class="duplicate-warning">⚠ Looks like “${escapeHtml(duplicate.title)}” (${escapeHtml(statusNames[duplicate.status] || duplicate.status)}) — possible duplicate.</span>` : ""}`;
+  } catch {
+    if (token === suggestRequest) box.innerHTML = "";
+  }
+}
+
+function addSuggestedTag(tag) {
+  const field = $("#node-form").elements.tags;
+  const tags = field.value.split(",").map((item) => item.trim()).filter(Boolean);
+  if (!tags.some((item) => item.toLowerCase() === tag.toLowerCase())) tags.push(tag);
+  field.value = tags.join(", ");
+  scheduleSuggestions();
+}
+
+function openBreakdown(id = state.selectedId) {
+  const node = findNode(id);
+  if (!node) return;
+  if (!state.ai.enabled) {
+    toast(`AI breakdown is unavailable: ${state.ai.reason || "AI is off"}`);
+    return;
+  }
+  state.breakdown = { nodeId: id, blocks: [] };
+  const form = $("#breakdown-form");
+  form.reset();
+  $("#breakdown-title").textContent = `Break down “${node.title}”`;
+  $("#breakdown-result").innerHTML = "";
+  $("#accept-breakdown").disabled = true;
+  $("#generate-breakdown").textContent = "Generate proposal";
+  $("#breakdown-dialog").showModal();
+  form.elements.guidance.focus();
+}
+
+async function generateBreakdown() {
+  const breakdown = state.breakdown;
+  if (!breakdown) return;
+  const button = $("#generate-breakdown");
+  const result = $("#breakdown-result");
+  button.disabled = true;
+  $("#accept-breakdown").disabled = true;
+  result.innerHTML = '<p class="ai-status">✦ Claude is thinking about this goal…</p>';
+  try {
+    const proposal = await request(`/ai/nodes/${breakdown.nodeId}/breakdown`, {
+      method: "POST",
+      body: JSON.stringify({ guidance: $("#breakdown-form").elements.guidance.value, today: localToday() }),
+    });
+    if (state.breakdown !== breakdown) return;
+    breakdown.blocks = proposal.blocks;
+    result.innerHTML = `${proposal.summary ? `<p class="breakdown-summary">${escapeHtml(proposal.summary)}</p>` : ""}${proposal.blocks.length
+      ? proposal.blocks.map((block, index) => `<div class="proposal"><input type="checkbox" checked data-index="${index}" aria-label="Include block ${index + 1}"><div><input type="text" value="${escapeHtml(block.title)}" maxlength="300" data-title-index="${index}" aria-label="Title for block ${index + 1}"><div class="proposal-meta">${escapeHtml(block.node_type)} · priority ${block.priority}${block.estimated_days ? ` · ~${formatDays(block.estimated_days)}` : ""}</div>${block.description ? `<div class="proposal-description">${escapeHtml(block.description)}</div>` : ""}</div></div>`).join("")
+      : '<p class="ai-status">Claude had nothing new to add. Try giving some guidance.</p>'}`;
+    $("#accept-breakdown").disabled = proposal.blocks.length === 0;
+    button.textContent = "Regenerate";
+  } catch (error) {
+    result.innerHTML = `<p class="ai-status error">${escapeHtml(error.message)}</p>`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function acceptBreakdown(event) {
+  event.preventDefault();
+  const breakdown = state.breakdown;
+  if (!breakdown?.blocks.length) return;
+  const result = $("#breakdown-result");
+  const blocks = [];
+  result.querySelectorAll('input[type="checkbox"][data-index]').forEach((checkbox) => {
+    if (!checkbox.checked) return;
+    const index = Number(checkbox.dataset.index);
+    const block = breakdown.blocks[index];
+    const title = result.querySelector(`input[data-title-index="${index}"]`).value.trim();
+    if (block && title) blocks.push({ ...block, title });
+  });
+  if (!blocks.length) {
+    toast("Select at least one block to add");
+    return;
+  }
+  $("#accept-breakdown").disabled = true;
+  try {
+    const created = await request(`/nodes/${breakdown.nodeId}/children`, {
+      method: "POST",
+      body: JSON.stringify({ blocks, source: "ai" }),
+    });
+    recordUndo({ kind: "delete-many", ids: created.created });
+    state.collapsed.delete(breakdown.nodeId);
+    state.selectedId = breakdown.nodeId;
+    state.fitPending = true;
+    state.breakdown = null;
+    $("#breakdown-dialog").close();
+    await refresh();
+    toast(`Added ${created.created.length} ${created.created.length === 1 ? "block" : "blocks"} — Ctrl+Z to undo`);
+  } catch (error) {
+    $("#accept-breakdown").disabled = false;
+    toast(error.message);
+  }
+}
+
+async function openReview() {
+  if (!state.ai.enabled) {
+    toast(`Weekly review is unavailable: ${state.ai.reason || "AI is off"}`);
+    return;
+  }
+  const body = $("#review-body");
+  body.innerHTML = '<p class="ai-status">✦ Claude is reading your week…</p>';
+  $("#review-dialog").showModal();
+  try {
+    const review = await request("/ai/review", {
+      method: "POST",
+      body: JSON.stringify({ today: localToday(), tz_offset: new Date().getTimezoneOffset() }),
+    });
+    const list = (items, empty) => (items.length
+      ? `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
+      : `<p class="insights-empty">${empty}</p>`);
+    body.innerHTML = `<p class="review-headline">${escapeHtml(review.headline)}</p>
+      <h3>Wins</h3>${list(review.wins, "No completions this week yet.")}
+      <h3>Needs attention</h3>${list(review.stuck, "Nothing stuck. Nice.")}
+      <h3>Focus next</h3>${review.focus.length ? review.focus.map((item) => `<button type="button" class="review-focus" data-project-id="${escapeHtml(item.project_id)}" data-node-id="${escapeHtml(item.node_id)}">${escapeHtml(item.title)}<small>${escapeHtml(item.why)}</small></button>`).join("") : '<p class="insights-empty">No focus items suggested.</p>'}
+      ${review.advice ? `<h3>Advice</h3><p class="breakdown-summary">${escapeHtml(review.advice)}</p>` : ""}
+      ${review.reflection_question ? `<p class="review-question">${escapeHtml(review.reflection_question)}</p>` : ""}`;
+  } catch (error) {
+    body.innerHTML = `<p class="ai-status error">${escapeHtml(error.message)}</p>`;
+  }
+}
 
 // ------------------------------------------------------------ trash dialog
 async function openTrash() {
@@ -1381,5 +1746,42 @@ $("#focus-body").addEventListener("click", (event) => {
   if (item) openNode(item.dataset.projectId, item.dataset.nodeId);
 });
 setFocusCollapsed(localStorage.getItem(FOCUS_COLLAPSED_KEY) === "1");
+$("#insights-toggle").addEventListener("click", () => {
+  setInsightsCollapsed(!$("#insights-panel").classList.contains("collapsed"));
+});
+$("#insights-body").addEventListener("click", (event) => {
+  const item = event.target.closest(".next-action, .forecast");
+  if (item) openNode(item.dataset.projectId, item.dataset.nodeId);
+});
+setInsightsCollapsed(localStorage.getItem(INSIGHTS_COLLAPSED_KEY) === "1");
+$("#quick-add-form").addEventListener("submit", submitQuickAdd);
+$("#quick-add-input").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") event.target.blur();
+});
+for (const name of ["title", "description"]) {
+  $("#node-form").elements[name].addEventListener("input", scheduleSuggestions);
+}
+$("#dialog-suggestions").addEventListener("click", (event) => {
+  const chip = event.target.closest(".suggest-chip");
+  if (chip) addSuggestedTag(chip.dataset.tag);
+});
+$("#open-review").addEventListener("click", openReview);
+$("#close-review").addEventListener("click", () => $("#review-dialog").close());
+$("#review-body").addEventListener("click", (event) => {
+  const item = event.target.closest(".review-focus");
+  if (!item) return;
+  $("#review-dialog").close();
+  openNode(item.dataset.projectId, item.dataset.nodeId);
+});
+$("#generate-breakdown").addEventListener("click", generateBreakdown);
+$("#breakdown-form").addEventListener("submit", acceptBreakdown);
+$("#close-breakdown").addEventListener("click", () => $("#breakdown-dialog").close());
+$("#breakdown-form").elements.guidance.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    generateBreakdown();
+  }
+});
+applyAiStatus();
 
 bootstrapAuthentication();

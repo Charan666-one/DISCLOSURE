@@ -1680,7 +1680,7 @@ def import_data(payload: ImportPayload) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
-# Insights (local ML, always available) and AI assistance (Claude, optional).
+# Insights (local ML, always available) and AI assistance (Claude or Groq, optional).
 # Neither ever changes tracker data on its own: they return proposals that the
 # user reviews and saves through the normal node endpoints.
 # --------------------------------------------------------------------------
@@ -1737,8 +1737,13 @@ def suggest_for_text(
 @app.get("/api/ai/status")
 def ai_status() -> dict[str, Any]:
     settings = ai.ai_settings()
-    return {"enabled": settings["enabled"], "model": settings["model"] if settings["enabled"] else None,
-            "reason": settings["reason"]}
+    return {
+        "enabled": settings["enabled"],
+        "provider": settings["provider"] if settings["enabled"] else None,
+        "label": settings["label"] if settings["enabled"] else None,
+        "model": settings["model"] if settings["enabled"] else None,
+        "reason": settings["reason"],
+    }
 
 
 def _ai_failure(exc: ai.AIError) -> HTTPException:
@@ -1754,7 +1759,7 @@ class QuickAddPayload(BaseModel):
 
 @app.post("/api/assist/parse")
 def assist_parse(payload: QuickAddPayload) -> dict[str, Any]:
-    """Turn one line of text into a draft block (Claude when enabled, rules otherwise)."""
+    """Turn one line of text into a draft block (AI provider when enabled, rules otherwise)."""
     current, _ = _resolve_today(payload.today, 0)
     candidates: list[dict[str, str]] = []
     with connect() as connection:
@@ -1764,13 +1769,15 @@ def assist_parse(payload: QuickAddPayload) -> dict[str, Any]:
             for node_id in tree.subtree_ids(project_id)[:150]:
                 candidates.append({"id": node_id, "path": " / ".join(tree.path(node_id))})
     notice = None
-    if payload.use_ai and ai.ai_settings()["enabled"]:
+    settings = ai.ai_settings()
+    if payload.use_ai and settings["enabled"]:
         try:
-            return {"source": "claude", "notice": None, "draft": ai.parse_quick_add(payload.text, current, candidates)}
+            draft = ai.parse_quick_add(payload.text, current, candidates)
+            return {"source": "ai", "provider": settings["label"], "notice": None, "draft": draft}
         except ai.AIError as exc:
             notice = f"{exc.detail}. Used the offline parser instead."
     draft = parse_quick_add(payload.text, current)
-    return {"source": "rules", "notice": notice, "draft": draft}
+    return {"source": "rules", "provider": None, "notice": notice, "draft": draft}
 
 
 class BreakdownPayload(BaseModel):

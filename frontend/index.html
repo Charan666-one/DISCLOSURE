@@ -83,7 +83,7 @@
           <div class="focus-header">
             <div><p class="eyebrow">INSIGHTS · LEARNED FROM YOUR HISTORY</p><h2 id="insights-heading">Where to put your energy</h2></div>
             <div class="insights-actions">
-              <button id="open-review" class="button button-ai" type="button" title="Claude writes a weekly review from your tracker data">✦ Weekly review</button>
+              <button id="open-review" class="button button-ai" type="button" title="AI writes a weekly review from your tracker data">✦ Weekly review</button>
               <button id="insights-toggle" class="text-button" aria-expanded="true" aria-controls="insights-body">Hide</button>
             </div>
           </div>
@@ -187,15 +187,15 @@
     </dialog>
     <dialog id="breakdown-dialog" class="wide-dialog" aria-labelledby="breakdown-title">
       <form id="breakdown-form" method="dialog">
-        <div class="dialog-header"><div><p class="eyebrow">✦ AI BREAKDOWN · CLAUDE</p><h2 id="breakdown-title">Break this goal down</h2></div><button type="button" class="icon-button" id="close-breakdown" aria-label="Close">×</button></div>
-        <p class="dialog-help">Claude proposes sub-blocks from this block's title, description and existing children. Nothing is saved until you choose. Notes are never sent.</p>
+        <div class="dialog-header"><div><p class="eyebrow" id="breakdown-eyebrow">✦ AI BREAKDOWN</p><h2 id="breakdown-title">Break this goal down</h2></div><button type="button" class="icon-button" id="close-breakdown" aria-label="Close">×</button></div>
+        <p class="dialog-help">The AI proposes sub-blocks from this block's title, description and existing children. Nothing is saved until you choose. Notes are never sent.</p>
         <label class="field-label">Guidance <span class="label-note">optional</span><input name="guidance" maxlength="1000" placeholder="e.g. I'm a beginner, I have 5 hours a week"></label>
         <div id="breakdown-result" class="breakdown-result"></div>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="generate-breakdown">Generate proposal</button><button type="submit" class="button button-dark" id="accept-breakdown" disabled>Add selected</button></div>
       </form>
     </dialog>
     <dialog id="review-dialog" class="wide-dialog" aria-labelledby="review-title">
-      <div class="dialog-header"><div><p class="eyebrow">✦ WEEKLY REVIEW · CLAUDE</p><h2 id="review-title">Your week in review</h2></div><button type="button" class="icon-button" id="close-review" aria-label="Close">×</button></div>
+      <div class="dialog-header"><div><p class="eyebrow" id="review-eyebrow">✦ WEEKLY REVIEW</p><h2 id="review-title">Your week in review</h2></div><button type="button" class="icon-button" id="close-review" aria-label="Close">×</button></div>
       <div id="review-body" class="review-body"></div>
     </dialog>
     <dialog id="trash-dialog" aria-labelledby="trash-title">

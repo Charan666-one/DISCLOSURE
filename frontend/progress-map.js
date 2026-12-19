@@ -1434,11 +1434,11 @@ function insightsSection(info) {
   return `<section class="detail-section"><div class="detail-section-heading"><h4>INSIGHTS <span class="ml-badge">learned</span></h4></div><div class="insight-block">${lines.map(([label, value]) => `<div class="insight-line"><span>${label}</span><span>${value}</span></div>`).join("")}${method ? `<div class="pattern-note">${method}</div>` : ""}${similar.length ? `<div class="detail-field-label">SIMILAR BLOCKS</div>${similar.slice(0, 3).map((item) => `<button type="button" class="similar-link" data-project-id="${escapeHtml(item.project_id)}" data-node-id="${escapeHtml(item.id)}">${escapeHtml(item.title)} <span class="child-link-meta">· ${escapeHtml(statusNames[item.status] || item.status)}</span>${item.possible_duplicate ? ' <span class="duplicate-flag">possible duplicate</span>' : ""}</button>`).join("")}` : ""}</div></section>`;
 }
 
-// ------------------------------------------------------------ AI assistance (Claude)
+// ------------------------------------------------------------ AI assistance (Claude or Groq)
 async function loadAiStatus() {
   try {
     const status = await request("/ai/status");
-    state.ai = { enabled: Boolean(status.enabled), reason: status.reason, model: status.model };
+    state.ai = { enabled: Boolean(status.enabled), reason: status.reason, model: status.model, label: status.label || "AI" };
   } catch {
     state.ai = { enabled: false, reason: "Could not check AI availability." };
   }
@@ -1447,17 +1447,20 @@ async function loadAiStatus() {
 
 function applyAiStatus() {
   const enabled = state.ai.enabled;
-  const tip = enabled ? "" : ` (unavailable: ${state.ai.reason || "AI is off"})`;
+  const name = state.ai.label || "AI";
+  const tip = enabled ? ` (${name}${state.ai.model ? ` · ${state.ai.model}` : ""})` : ` (unavailable: ${state.ai.reason || "AI is off"})`;
+  $("#breakdown-eyebrow").textContent = enabled ? `✦ AI BREAKDOWN · ${name.toUpperCase()}` : "✦ AI BREAKDOWN";
+  $("#review-eyebrow").textContent = enabled ? `✦ WEEKLY REVIEW · ${name.toUpperCase()}` : "✦ WEEKLY REVIEW";
   const review = $("#open-review");
   review.disabled = !enabled;
-  review.title = `Claude writes a weekly review from your tracker data${tip}`;
+  review.title = `${name} writes a weekly review from your tracker data${tip}`;
   const breakdown = $("#ai-breakdown");
   if (breakdown) {
     breakdown.disabled = !enabled;
-    breakdown.title = `Claude proposes sub-blocks (B)${tip}`;
+    breakdown.title = `${name} proposes sub-blocks (B)${tip}`;
   }
   $("#quick-add-input").title = enabled
-    ? "Type a block in plain language and press Enter. Claude fills in the details; you review before saving."
+    ? `Type a block in plain language and press Enter. ${name} fills in the details; you review before saving.`
     : "Type a block in plain language and press Enter. Parsed offline (dates like 'friday', 'in 3 days', #tags, !high).";
 }
 
@@ -1484,7 +1487,7 @@ async function submitQuickAdd(event) {
     input.value = "";
     openNodeDialog({ mode: "block", anchorId, placement: "child", draft });
     const where = findNode(anchorId)?.title;
-    $("#dialog-eyebrow").textContent = result.source === "claude" ? "✦ DRAFTED BY CLAUDE · REVIEW AND SAVE" : "QUICK ADD · REVIEW AND SAVE";
+    $("#dialog-eyebrow").textContent = result.source === "ai" ? `✦ DRAFTED BY ${(result.provider || "AI").toUpperCase()} · REVIEW AND SAVE` : "QUICK ADD · REVIEW AND SAVE";
     if (result.notice) toast(result.notice);
     else if (where) toast(`Will be added under “${where}”`);
   } catch (error) {
@@ -1555,7 +1558,7 @@ async function generateBreakdown() {
   const result = $("#breakdown-result");
   button.disabled = true;
   $("#accept-breakdown").disabled = true;
-  result.innerHTML = '<p class="ai-status">✦ Claude is thinking about this goal…</p>';
+  result.innerHTML = `<p class="ai-status">✦ ${escapeHtml(state.ai.label || "AI")} is thinking about this goal…</p>`;
   try {
     const proposal = await request(`/ai/nodes/${breakdown.nodeId}/breakdown`, {
       method: "POST",
@@ -1565,7 +1568,7 @@ async function generateBreakdown() {
     breakdown.blocks = proposal.blocks;
     result.innerHTML = `${proposal.summary ? `<p class="breakdown-summary">${escapeHtml(proposal.summary)}</p>` : ""}${proposal.blocks.length
       ? proposal.blocks.map((block, index) => `<div class="proposal"><input type="checkbox" checked data-index="${index}" aria-label="Include block ${index + 1}"><div><input type="text" value="${escapeHtml(block.title)}" maxlength="300" data-title-index="${index}" aria-label="Title for block ${index + 1}"><div class="proposal-meta">${escapeHtml(block.node_type)} · priority ${block.priority}${block.estimated_days ? ` · ~${formatDays(block.estimated_days)}` : ""}</div>${block.description ? `<div class="proposal-description">${escapeHtml(block.description)}</div>` : ""}</div></div>`).join("")
-      : '<p class="ai-status">Claude had nothing new to add. Try giving some guidance.</p>'}`;
+      : '<p class="ai-status">No new blocks were proposed. Try giving some guidance.</p>'}`;
     $("#accept-breakdown").disabled = proposal.blocks.length === 0;
     button.textContent = "Regenerate";
   } catch (error) {
@@ -1618,7 +1621,7 @@ async function openReview() {
     return;
   }
   const body = $("#review-body");
-  body.innerHTML = '<p class="ai-status">✦ Claude is reading your week…</p>';
+  body.innerHTML = `<p class="ai-status">✦ ${escapeHtml(state.ai.label || "AI")} is reading your week…</p>`;
   $("#review-dialog").showModal();
   try {
     const review = await request("/ai/review", {

@@ -1,13 +1,15 @@
-"""Optional Claude-powered assistance.
+"""Optional AI assistance, powered by Claude (Anthropic) or Groq.
 
-Design rules (see README "AI and ML"):
-* Off unless an Anthropic credential is configured (ANTHROPIC_API_KEY or
-  ANTHROPIC_AUTH_TOKEN); DISCLOSURE_AI=off forces it off.
-* Claude only *proposes*.  Every response is a draft the user reviews in the UI;
-  nothing here writes to the database.
+Design rules (see README "AI and machine learning"):
+* Off unless a provider credential is configured: ANTHROPIC_API_KEY (or
+  ANTHROPIC_AUTH_TOKEN) for Claude, GROQ_API_KEY for Groq.  When both are set,
+  Claude is used unless DISCLOSURE_AI_PROVIDER=groq.  DISCLOSURE_AI=off forces
+  everything off.
+* The model only *proposes*.  Every response is a draft the user reviews in the
+  UI; nothing here writes to the database.
 * Only the text needed for the request is sent (titles, descriptions, dates,
   statuses).  Notes and attachments are never sent.
-* Output is constrained with structured outputs and re-validated server-side.
+* Output is constrained to a JSON schema and re-validated server-side.
 """
 
 from __future__ import annotations
@@ -19,12 +21,17 @@ from datetime import date, timedelta
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger("disclosure.ai")
-DEFAULT_MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+OFF_VALUES = {"off", "0", "false", "no"}
+PROVIDERS: dict[str, dict[str, str]] = {
+    "anthropic": {"label": "Claude", "package": "anthropic", "model": "claude-opus-5-5", "key": "ANTHROPIC_API_KEY"},
+    "groq": {"label": "Groq", "package": "groq", "model": "openai/gpt-oss-120b", "key": "GROQ_API_KEY"},
+}
+DEFAULT_MODEL = PROVIDERS["anthropic"]["model"]
 
 
 class AIError(Exception):
@@ -35,19 +42,50 @@ class AIError(Exception):
 
 
 # ----------------------------------------------------------------- settings
+def _has_credential(provider: str) -> bool:
+    if provider == "anthropic":
+        return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+    return bool(os.environ.get("GROQ_API_KEY"))
+
+
+def _model_for(provider: str) -> str:
+    override = os.environ.get("DISCLOSURE_AI_MODEL", "").strip()
+    # Ignore a model ID that obviously belongs to the other provider (e.g. after switching keys).
+    if override and override.startswith("claude-") == (provider == "anthropic"):
+        return override
+    return PROVIDERS[provider]["model"]
+
+
 def ai_settings() -> dict[str, Any]:
     switch = os.environ.get("DISCLOSURE_AI", "auto").strip().lower()
-    has_credential = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
-    installed = importlib.util.find_spec("anthropic") is not None
-    enabled = installed and switch not in {"off", "0", "false", "no"} and (has_credential or switch == "on")
+    choice = os.environ.get("DISCLOSURE_AI_PROVIDER", "auto").strip().lower()
+    if choice in PROVIDERS:
+        provider = choice
+    elif _has_credential("anthropic"):
+        provider = "anthropic"
+    elif _has_credential("groq"):
+        provider = "groq"
+    else:
+        provider = "anthropic"  # DISCLOSURE_AI=on with credentials from `ant auth login`
+    info = PROVIDERS[provider]
+    installed = importlib.util.find_spec(info["package"]) is not None
+    enabled = installed and switch not in OFF_VALUES and (_has_credential(provider) or switch == "on")
+    if enabled:
+        reason = None
+    elif switch in OFF_VALUES:
+        reason = "Disabled with DISCLOSURE_AI=off"
+    elif not installed:
+        reason = f"Install the {info['package']} package"
+    elif choice in PROVIDERS:
+        reason = f"Set {info['key']} on the server to enable AI features"
+    else:
+        reason = "Set GROQ_API_KEY or ANTHROPIC_API_KEY on the server to enable AI features"
     return {
         "enabled": enabled,
-        "model": os.environ.get("DISCLOSURE_AI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
-        "reason": None if enabled else (
-            "Install the anthropic package" if not installed
-            else "Disabled with DISCLOSURE_AI=off" if switch in {"off", "0", "false", "no"}
-            else "Set ANTHROPIC_API_KEY on the server to enable Claude features"
-        ),
+        "provider": provider,
+        "label": info["label"],
+        "model": _model_for(provider),
+        "reason": reason,
     }
 
 
@@ -59,19 +97,37 @@ def _client():
 
 
 def get_client():
-    """Indirection so tests can substitute a fake client."""
+    """Indirection so tests can substitute a fake Anthropic client."""
     return _client()
+
+
+@lru_cache(maxsize=1)
+def _groq_client():
+    import groq
+
+    return groq.Groq(timeout=60.0, max_retries=2)
+
+
+def get_groq_client():
+    """Indirection so tests can substitute a fake Groq client."""
+    return _groq_client()
 
 
 def _call(output_type: type[BaseModel], system: str, prompt: str, effort: str) -> BaseModel:
     settings = ai_settings()
     if not settings["enabled"]:
         raise AIError(503, settings["reason"])
+    if settings["provider"] == "groq":
+        return _call_groq(output_type, system, prompt, effort, settings["model"])
+    return _call_anthropic(output_type, system, prompt, effort, settings["model"])
+
+
+def _call_anthropic(output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str) -> BaseModel:
     import anthropic
 
     try:
         response = get_client().beta.messages.parse(
-            model=settings["model"],
+            model=model,
             max_tokens=16000,
             system=system,
             messages=[{"role": "user", "content": prompt}],
@@ -100,6 +156,73 @@ def _call(output_type: type[BaseModel], system: str, prompt: str, effort: str) -
     if response.stop_reason == "max_tokens" or response.parsed_output is None:
         raise AIError(502, "Claude returned an incomplete answer; try again")
     return response.parsed_output
+
+
+def strict_schema(output_type: type[BaseModel]) -> dict[str, Any]:
+    """JSON schema in the form strict structured outputs require.
+
+    Nested models are inlined, every property is required (optional values are
+    nullable instead) and objects reject extra keys.
+    """
+    raw = output_type.model_json_schema()
+    definitions = raw.get("$defs", {})
+
+    def walk(node: dict[str, Any]) -> dict[str, Any]:
+        if "$ref" in node:
+            return walk(definitions[node["$ref"].rsplit("/", 1)[-1]])
+        result = {key: value for key, value in node.items() if key not in {"title", "default", "$defs"}}
+        if "properties" in result:
+            result["properties"] = {name: walk(sub) for name, sub in result["properties"].items()}
+            result["required"] = list(result["properties"])
+            result["additionalProperties"] = False
+        if "items" in result:
+            result["items"] = walk(result["items"])
+        if "anyOf" in result:
+            result["anyOf"] = [walk(sub) for sub in result["anyOf"]]
+        return result
+
+    return walk(raw)
+
+
+def _call_groq(output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str) -> BaseModel:
+    import groq
+
+    options: dict[str, Any] = {}
+    if model.startswith("openai/gpt-oss"):
+        options["reasoning_effort"] = effort  # low / medium / high on reasoning models
+    try:
+        response = get_groq_client().chat.completions.create(
+            model=model,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": output_type.__name__, "strict": True, "schema": strict_schema(output_type)},
+            },
+            max_completion_tokens=8000,
+            **options,
+        )
+    except groq.AuthenticationError as exc:
+        raise AIError(503, "The Groq API key was rejected; check GROQ_API_KEY") from exc
+    except groq.PermissionDeniedError as exc:
+        raise AIError(503, "The Groq API key cannot use this model") from exc
+    except groq.RateLimitError as exc:
+        raise AIError(429, "Groq is rate limited right now; try again in a minute") from exc
+    except groq.BadRequestError as exc:
+        logger.error("Groq rejected the request", extra={"error_type": type(exc).__name__})
+        raise AIError(502, "Groq could not process this request; try again or rephrase it") from exc
+    except groq.APIStatusError as exc:
+        raise AIError(502, f"Groq is unavailable ({exc.status_code}); try again later") from exc
+    except groq.APIConnectionError as exc:
+        raise AIError(503, "Could not reach the Groq API from the server") from exc
+
+    choice = response.choices[0] if response.choices else None
+    content = choice.message.content if choice else None
+    if choice is None or choice.finish_reason == "length" or not content:
+        raise AIError(502, "Groq returned an incomplete answer; try again")
+    try:
+        return output_type.model_validate_json(content)
+    except ValidationError as exc:
+        raise AIError(502, "Groq returned an answer in the wrong format; try again") from exc
 
 
 def _date_context(today: date) -> str:
@@ -142,7 +265,7 @@ Rules:
 - title: short, imperative, without dates, priority words or hashtags.
 - description: only details the user actually wrote beyond the title; otherwise "".
 - node_type: one lowercase word such as task, goal, milestone, habit, project or research.
-- priority: 1 (low) to 5 (high); 3 when the text gives no signal.
+- priority: 1 (low) to 5 (high). Explicit markers win: !high, !urgent or p5 mean 5; !low or p1 mean 1; pN means N. Otherwise words like important, urgent or asap mean 4 or 5, someday means 1 or 2, and no signal means 3.
 - dates: resolve relative dates ("friday", "next week", "in 3 days") against today's date, ISO YYYY-MM-DD; null when absent.
 - tags: hashtags or obvious topic words the user wrote; at most 5; no '#'.
 - status: in_progress only if the user says they already started.

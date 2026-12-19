@@ -1,9 +1,13 @@
-"""Tests for local ML insights and the optional Claude assistance (Claude is mocked)."""
+"""Tests for local ML insights and the optional AI assistance (Claude and Groq are mocked)."""
 
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import json
+
 import anthropic
+import groq
+import httpx
 import httpx2
 import pytest
 
@@ -177,6 +181,8 @@ class FakeMessages:
 def fake_claude(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-not-real")
     monkeypatch.delenv("DISCLOSURE_AI", raising=False)
+    monkeypatch.delenv("DISCLOSURE_AI_PROVIDER", raising=False)
+    monkeypatch.delenv("DISCLOSURE_AI_MODEL", raising=False)
 
     def install(**kwargs):
         messages = FakeMessages(**kwargs)
@@ -189,8 +195,11 @@ def fake_claude(monkeypatch):
 def test_ai_is_disabled_without_credentials(client, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("DISCLOSURE_AI_PROVIDER", raising=False)
     status = client.get("/api/ai/status").json()
-    assert status["enabled"] is False and "ANTHROPIC_API_KEY" in status["reason"]
+    assert status["enabled"] is False and status["provider"] is None
+    assert "GROQ_API_KEY" in status["reason"] and "ANTHROPIC_API_KEY" in status["reason"]
     node = create_node(client, "Goal")
     assert client.post(f"/api/ai/nodes/{node['id']}/breakdown", json={}).status_code == 503
     parsed = client.post("/api/assist/parse", json={"text": "Buy milk tomorrow #home"}).json()
@@ -216,7 +225,7 @@ def test_quick_add_with_claude_validates_output(client, fake_claude):
     })
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["source"] == "claude"
+    assert body["source"] == "ai" and body["provider"] == "Claude"
     draft = body["draft"]
     assert draft["priority"] == 5 and draft["node_type"] == "task"
     assert draft["start_date"] is None and draft["due_date"] == "2026-06-12"
@@ -319,3 +328,122 @@ def test_bulk_children_validation(client):
     assert client.post(f"/api/nodes/{goal['id']}/children", json={"blocks": [{"title": "  "}]}).status_code == 422
     assert client.post("/api/nodes/missing/children", json={"blocks": [{"title": "A"}]}).status_code == 404
     assert client.get("/api/nodes").json()[0]["children"] == []
+
+
+# ------------------------------------------------------------------ Groq
+class FakeCompletions:
+    def __init__(self, content=None, error=None, finish_reason="stop"):
+        self.content, self.error, self.finish_reason, self.calls = content, error, finish_reason, []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        message = SimpleNamespace(content=self.content)
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason=self.finish_reason, message=message)])
+
+
+@pytest.fixture
+def fake_groq(monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCLOSURE_AI", "DISCLOSURE_AI_PROVIDER", "DISCLOSURE_AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "test-key-not-real")
+
+    def install(**kwargs):
+        completions = FakeCompletions(**kwargs)
+        monkeypatch.setattr(ai, "get_groq_client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+        return completions
+
+    return install
+
+
+def groq_error(cls, status):
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    return cls("error", response=httpx.Response(status, request=request), body=None)
+
+
+def test_provider_selection(monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISCLOSURE_AI", "DISCLOSURE_AI_PROVIDER", "DISCLOSURE_AI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "g")
+    settings = ai.ai_settings()
+    assert settings["enabled"] and settings["provider"] == "groq" and settings["model"] == "openai/gpt-oss-120b"
+    # A Claude model ID left over in the environment is ignored for Groq, and vice versa.
+    monkeypatch.setenv("DISCLOSURE_AI_MODEL", "claude-opus-5-5")
+    assert ai.ai_settings()["model"] == "openai/gpt-oss-120b"
+    monkeypatch.setenv("DISCLOSURE_AI_MODEL", "qwen/qwen3-32b")
+    assert ai.ai_settings()["model"] == "qwen/qwen3-32b"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    settings = ai.ai_settings()
+    assert settings["provider"] == "anthropic" and settings["model"] == "claude-opus-5-5"
+    monkeypatch.setenv("DISCLOSURE_AI_PROVIDER", "groq")
+    assert ai.ai_settings()["provider"] == "groq"
+    monkeypatch.delenv("GROQ_API_KEY")
+    settings = ai.ai_settings()
+    assert not settings["enabled"] and settings["reason"] == "Set GROQ_API_KEY on the server to enable AI features"
+
+
+def test_strict_schema_inlines_models_and_requires_every_field():
+    schema = ai.strict_schema(ai.BreakdownProposal)
+    assert "$defs" not in json.dumps(schema) and "$ref" not in json.dumps(schema)
+    assert schema["additionalProperties"] is False and schema["required"] == ["summary", "blocks"]
+    item = schema["properties"]["blocks"]["items"]
+    assert item["additionalProperties"] is False
+    assert item["required"] == ["title", "description", "node_type", "priority", "estimated_days"]
+    assert {"type": "null"} in item["properties"]["estimated_days"]["anyOf"]
+    assert "title" in item["properties"]  # field named "title" survives metadata stripping
+
+
+def test_quick_add_with_groq(client, fake_groq):
+    project = create_node(client, "Novel")
+    chapter = create_node(client, "Chapter 2", parent_id=project["id"])
+    completions = fake_groq(content=json.dumps({
+        "title": "Draft the opening scene", "description": "", "node_type": "task", "priority": 4,
+        "start_date": None, "due_date": "2026-06-12", "tags": ["writing"], "status": "not_started",
+        "parent_id": chapter["id"],
+    }))
+    status = client.get("/api/ai/status").json()
+    assert status["enabled"] and status["label"] == "Groq" and status["model"] == "openai/gpt-oss-120b"
+    body = client.post("/api/assist/parse", json={
+        "text": "draft the opening scene by friday", "project_id": project["id"], "today": "2026-06-10",
+    }).json()
+    assert body["source"] == "ai" and body["provider"] == "Groq"
+    assert body["draft"]["parent_id"] == chapter["id"] and body["draft"]["due_date"] == "2026-06-12"
+    call = completions.calls[0]
+    assert call["model"] == "openai/gpt-oss-120b" and call["reasoning_effort"] == "low"
+    assert call["messages"][0]["role"] == "system" and chapter["id"] in call["messages"][1]["content"]
+    response_format = call["response_format"]
+    assert response_format["type"] == "json_schema" and response_format["json_schema"]["strict"] is True
+    assert response_format["json_schema"]["schema"] == ai.strict_schema(ai.QuickAddDraft)
+
+
+def test_groq_errors_and_bad_output(client, fake_groq):
+    goal = create_node(client, "Goal")
+    url = f"/api/ai/nodes/{goal['id']}/breakdown"
+    fake_groq(content='{"summary": "x"}')
+    response = client.post(url, json={})
+    assert response.status_code == 502 and "wrong format" in response.json()["detail"]
+    fake_groq(content='{"summary": "x", "blocks": []', finish_reason="length")
+    assert "incomplete" in client.post(url, json={}).json()["detail"]
+    fake_groq(error=groq_error(groq.AuthenticationError, 401))
+    response = client.post(url, json={})
+    assert response.status_code == 503 and "GROQ_API_KEY" in response.json()["detail"]
+    fake_groq(error=groq_error(groq.RateLimitError, 429))
+    assert client.post(url, json={}).status_code == 429
+    body = client.post("/api/assist/parse", json={"text": "Pay rent tomorrow"}).json()
+    assert body["source"] == "rules" and "Groq is rate limited" in body["notice"]
+
+
+def test_breakdown_with_groq(client, fake_groq):
+    goal = create_node(client, "Learn to cook")
+    create_node(client, "Buy knives", parent_id=goal["id"])
+    completions = fake_groq(content=json.dumps({"summary": "Basics first.", "blocks": [
+        {"title": "Buy knives", "description": "", "node_type": "task", "priority": 3, "estimated_days": 1},
+        {"title": "Cook five recipes", "description": "Done when five dishes are made.", "node_type": "milestone",
+         "priority": 9, "estimated_days": None},
+    ]}))
+    proposal = client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={"guidance": "vegetarian"}).json()
+    assert [block["title"] for block in proposal["blocks"]] == ["Cook five recipes"]
+    assert proposal["blocks"][0]["priority"] == 5
+    assert completions.calls[0]["reasoning_effort"] == "medium"
+    assert "vegetarian" in completions.calls[0]["messages"][1]["content"]

@@ -14,6 +14,22 @@ from argon2 import extract_parameters
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "goals.db"
 DEVELOPMENT_HOSTS = ("localhost", "127.0.0.1", "testserver")
+DEFAULT_SESSION_TTL_HOURS = 7 * 24
+DEFAULT_AUTO_BACKUP_HOURS = 24
+DEFAULT_BACKUP_RETENTION = 14
+
+
+def _bounded_number(name: str, default: float, minimum: float, maximum: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number") from exc
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{name} must be between {minimum:g} and {maximum:g}")
+    return value
 
 
 def normalize_origin(
@@ -98,6 +114,9 @@ class Settings:
     remote_backup_prefix: str
     remote_backup_region: str | None
     remote_backup_endpoint_url: str | None
+    session_ttl_seconds: int = DEFAULT_SESSION_TTL_HOURS * 3600
+    auto_backup_hours: float = DEFAULT_AUTO_BACKUP_HOURS
+    backup_retention: int = DEFAULT_BACKUP_RETENTION
 
     @property
     def production(self) -> bool:
@@ -188,6 +207,16 @@ def load_settings(validate: bool = False) -> Settings:
             "GOAL_TRACKER_REMOTE_BACKUP_ENDPOINT_URL must use HTTPS in production"
         )
 
+    session_ttl_seconds = int(
+        _bounded_number("SESSION_TTL_HOURS", DEFAULT_SESSION_TTL_HOURS, 1, 720) * 3600
+    )
+    auto_backup_hours = _bounded_number(
+        "GOAL_TRACKER_AUTO_BACKUP_HOURS", DEFAULT_AUTO_BACKUP_HOURS, 0, 24 * 30
+    )
+    backup_retention = int(
+        _bounded_number("GOAL_TRACKER_BACKUP_RETENTION", DEFAULT_BACKUP_RETENTION, 1, 1000)
+    )
+
     if validate:
         if not password_hash.startswith("$argon2id$"):
             raise RuntimeError("AUTH_PASSWORD_HASH must be an Argon2id password hash")
@@ -219,4 +248,7 @@ def load_settings(validate: bool = False) -> Settings:
         remote_backup_prefix=remote_backup_prefix,
         remote_backup_region=remote_backup_region,
         remote_backup_endpoint_url=remote_backup_endpoint_url,
+        session_ttl_seconds=session_ttl_seconds,
+        auto_backup_hours=auto_backup_hours,
+        backup_retention=backup_retention,
     )

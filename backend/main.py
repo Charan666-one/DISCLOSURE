@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import hmac
 import logging
@@ -8,7 +9,8 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from argon2 import PasswordHasher
@@ -21,15 +23,19 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.auth import (
     CSRF_COOKIE,
+    MAX_ACTIVE_SESSIONS,
     SESSION_COOKIE,
-    SESSION_TTL_SECONDS,
     active_session,
     create_session,
     csrf_matches,
     generate_token,
+    prune_sessions,
+    renew_session,
     token_digest,
 )
-from backend.config import DEFAULT_DB, ROOT, load_settings, normalize_origin
+from backend.backup import run_scheduled_backup
+from backend.config import ROOT, load_settings, normalize_origin
+from backend.tree import NODE_ORDER, NodeTree, json_value
 
 FRONTEND = ROOT / "frontend"
 STATUSES = ("not_started", "in_progress", "blocked", "completed", "paused", "cancelled")
@@ -75,6 +81,10 @@ def connect() -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA journal_mode = WAL")
+    # WAL + NORMAL is durable across application crashes and much faster for
+    # the many small transactions this app performs.
+    connection.execute("PRAGMA synchronous = NORMAL")
+    connection.execute("PRAGMA busy_timeout = 10000")
     return connection
 
 
@@ -127,6 +137,8 @@ def initialize_database() -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_events_node_created ON events(node_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(event_type, created_at DESC);
             CREATE TABLE IF NOT EXISTS auth_sessions (
                 token_hash TEXT PRIMARY KEY,
                 csrf_hash TEXT NOT NULL,
@@ -153,23 +165,59 @@ def initialize_database() -> None:
         connection.execute("COMMIT")
 
 
+async def _backup_scheduler() -> None:
+    """Periodically create verified local backups (and remote copies if configured)."""
+    while True:
+        settings = load_settings()
+        if settings.auto_backup_hours <= 0:
+            return
+        try:
+            created = await asyncio.to_thread(run_scheduled_backup, settings)
+            if created is not None:
+                logger.info("Automatic backup created")
+        except Exception as exc:  # never let a backup failure stop the app
+            logger.error("Automatic backup failed", extra={"error_type": type(exc).__name__})
+        # Check hourly; run_scheduled_backup only backs up when the newest is stale.
+        await asyncio.sleep(min(3600, settings.auto_backup_hours * 3600))
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     load_settings(validate=True)
     initialize_database()
-    yield
+    scheduler = asyncio.create_task(_backup_scheduler())
+    try:
+        yield
+    finally:
+        scheduler.cancel()
+        try:
+            await scheduler
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 initial_settings = load_settings()
 app = FastAPI(
     title="DISCLOSURE — Personal Goal Tracker",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
     docs_url=None if initial_settings.production else "/docs",
     redoc_url=None if initial_settings.production else "/redoc",
     openapi_url=None if initial_settings.production else "/openapi.json",
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(initial_settings.allowed_hosts))
+
+
+def _validate_iso_date(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise ValueError("dates must use the YYYY-MM-DD format") from exc
 
 
 class NodeCreate(BaseModel):
@@ -196,7 +244,14 @@ class NodeCreate(BaseModel):
     def title_not_blank(self):
         if not self.title.strip():
             raise ValueError("title cannot be blank")
+        if self.start_date and self.due_date and self.start_date > self.due_date:
+            raise ValueError("start_date cannot be after due_date")
         return self
+
+    @field_validator("start_date", "due_date")
+    @classmethod
+    def dates_are_iso(cls, value: str | None) -> str | None:
+        return _validate_iso_date(value)
 
     @field_validator("tags")
     @classmethod
@@ -259,6 +314,11 @@ class NodeUpdate(BaseModel):
                 raise ValueError(f"{field} cannot be null")
         return self
 
+    @field_validator("start_date", "due_date")
+    @classmethod
+    def dates_are_iso(cls, value: str | None) -> str | None:
+        return _validate_iso_date(value)
+
     @field_validator("tags")
     @classmethod
     def tags_are_bounded(cls, tags: list[str] | None) -> list[str] | None:
@@ -295,6 +355,8 @@ class ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+DEFAULT_BODY_LIMIT = 1024 * 1024
+IMPORT_BODY_LIMIT = 16 * 1024 * 1024
 PUBLIC_API_PATHS = {
     "/api/health",
     "/api/auth/csrf",
@@ -329,6 +391,14 @@ def _set_auth_cookies(
         samesite="lax",
         path="/",
     )
+
+
+def _refresh_auth_cookies(request: Request, response: Response, settings, max_age: int) -> None:
+    """Re-issue the existing session/CSRF cookies with a renewed lifetime."""
+    session_token = request.cookies.get(SESSION_COOKIE)
+    csrf_token = request.cookies.get(CSRF_COOKIE)
+    if session_token and csrf_token:
+        _set_auth_cookies(response, session_token, csrf_token, settings.production, max_age)
 
 
 def _delete_auth_cookies(response: Response, secure: bool) -> None:
@@ -375,10 +445,11 @@ async def protect_private_api(request: Request, call_next):
     path = request.url.path
     settings = load_settings()
     if path.startswith("/api/") and request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+        body_limit = IMPORT_BODY_LIMIT if path == "/api/import" else DEFAULT_BODY_LIMIT
         content_length = request.headers.get("content-length")
         if content_length:
             try:
-                if int(content_length) > 1024 * 1024:
+                if int(content_length) > body_limit:
                     return _add_security_headers(JSONResponse(
                         status_code=413,
                         content={"detail": "Request body too large"},
@@ -392,7 +463,7 @@ async def protect_private_api(request: Request, call_next):
                 ), settings)
 
         body = await request.body()
-        if len(body) > 1024 * 1024:
+        if len(body) > body_limit:
             return _add_security_headers(JSONResponse(
                 status_code=413,
                 content={"detail": "Request body too large"},
@@ -419,6 +490,7 @@ async def protect_private_api(request: Request, call_next):
                 ), settings)
         # Originless clients still need valid CSRF proof in the route/session checks below.
 
+    renewed_max_age: int | None = None
     if path.startswith("/api/") and path not in PUBLIC_API_PATHS:
         try:
             with connect() as connection:
@@ -442,6 +514,9 @@ async def protect_private_api(request: Request, call_next):
                     )
                     response.headers["Cache-Control"] = "no-store"
                     return _add_security_headers(response, settings)
+                renewed_max_age = renew_session(
+                    connection, session, settings.session_ttl_seconds
+                )
         except sqlite3.Error as exc:
             logger.error(
                 "Database operation failed",
@@ -454,6 +529,8 @@ async def protect_private_api(request: Request, call_next):
             return _add_security_headers(response, settings)
 
     response = await call_next(request)
+    if renewed_max_age is not None:
+        _refresh_auth_cookies(request, response, settings, renewed_max_age)
     _add_security_headers(response, settings)
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
@@ -599,7 +676,7 @@ def _set_csrf_cookie(response: Response, token: str, secure: bool, max_age: int)
 def issue_csrf_token(response: Response) -> dict[str, str]:
     settings = load_settings()
     token = generate_token()
-    _set_csrf_cookie(response, token, settings.production, SESSION_TTL_SECONDS)
+    _set_csrf_cookie(response, token, settings.production, settings.session_ttl_seconds)
     return {"csrf_token": token}
 
 
@@ -614,6 +691,9 @@ def read_session(request: Request, response: Response) -> dict[str, Any]:
         )
         if session is None:
             return {"authenticated": False}
+        max_age = renew_session(connection, session, settings.session_ttl_seconds)
+        if max_age is None:
+            max_age = max(1, session["expires_at"] - int(time.time()))
         csrf_token = request.cookies.get(CSRF_COOKIE)
         if not csrf_token or not hmac.compare_digest(
             token_digest(csrf_token, settings.session_secret), session["csrf_hash"]
@@ -623,7 +703,13 @@ def read_session(request: Request, response: Response) -> dict[str, Any]:
                 "UPDATE auth_sessions SET csrf_hash = ? WHERE token_hash = ?",
                 (token_digest(csrf_token, settings.session_secret), session["token_hash"]),
             )
-        _set_csrf_cookie(response, csrf_token, settings.production, SESSION_TTL_SECONDS)
+        _set_auth_cookies(
+            response,
+            request.cookies.get(SESSION_COOKIE) or "",
+            csrf_token,
+            settings.production,
+            max_age,
+        )
         return {"authenticated": True, "csrf_token": csrf_token}
 
 
@@ -656,12 +742,16 @@ def login(payload: LoginPayload, request: Request, response: Response) -> dict[s
         connection.execute("BEGIN IMMEDIATE")
         try:
             _reset_login_protection(connection, client_key, account_key)
-            connection.execute("DELETE FROM auth_sessions")
-            connection.execute(
-                "DELETE FROM auth_sessions WHERE expires_at <= ?", (now,)
-            )
+            # Rotate this browser's previous session; other devices stay signed in.
+            previous_token = request.cookies.get(SESSION_COOKIE)
+            if previous_token:
+                connection.execute(
+                    "DELETE FROM auth_sessions WHERE token_hash = ?",
+                    (token_digest(previous_token, settings.session_secret),),
+                )
+            prune_sessions(connection, now, MAX_ACTIVE_SESSIONS - 1)
             session_token, csrf_token, expires_at = create_session(
-                connection, settings.session_secret, now
+                connection, settings.session_secret, now, settings.session_ttl_seconds
             )
             connection.commit()
         except BaseException:
@@ -737,84 +827,20 @@ def get_node(connection: sqlite3.Connection, node_id: str) -> sqlite3.Row:
     return row
 
 
-def json_value(value: str) -> Any:
-    return json.loads(value)
-
-
-def effective_progress(
-    connection: sqlite3.Connection,
-    node: sqlite3.Row,
-    aggregation: str,
-    memo: dict[str, float] | None = None,
-) -> float:
-    if memo is None:
-        memo = {}
-    if node["id"] in memo:
-        return memo[node["id"]]
-    if node["progress_override"] is not None:
-        memo[node["id"]] = node["progress_override"]
-        return node["progress_override"]
-
-    children = connection.execute(
-        "SELECT * FROM nodes WHERE parent_id = ? ORDER BY position, created_at, id",
-        (node["id"],),
-    ).fetchall()
-    if not children:
-        memo[node["id"]] = 0.0
-        return 0.0
-
-    values = [effective_progress(connection, child, aggregation, memo) for child in children]
-    if aggregation == "weighted":
-        weights = [child["priority"] for child in children]
-        result = sum(value * weight for value, weight in zip(values, weights)) / sum(weights)
-    else:
-        result = sum(values) / len(values)
-    memo[node["id"]] = round(result, 2)
-    return memo[node["id"]]
-
-
 def serialize_node(
     connection: sqlite3.Connection,
-    row: sqlite3.Row,
-    aggregation: str,
-    memo: dict[str, float],
+    node_id: str,
+    aggregation: str = "equal",
     include_children: bool = True,
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "id": row["id"],
-        "title": row["title"],
-        "description": row["description"],
-        "node_type": row["node_type"],
-        "parent_id": row["parent_id"],
-        "position": row["position"],
-        "status": row["status"],
-        "progress_override": row["progress_override"],
-        "progress": effective_progress(connection, row, aggregation, memo),
-        "priority": row["priority"],
-        "start_date": row["start_date"],
-        "due_date": row["due_date"],
-        "tags": json_value(row["tags"]),
-        "notes": row["notes"],
-        "attachments": json_value(row["attachments"]),
-        "metadata": json_value(row["metadata"]),
-        "canvas_x": row["canvas_x"],
-        "canvas_y": row["canvas_y"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-        "dependency_count": connection.execute(
-            "SELECT COUNT(*) FROM dependencies WHERE source_id = ? OR target_id = ?",
-            (row["id"], row["id"]),
-        ).fetchone()[0],
-    }
-    if include_children:
-        children = connection.execute(
-            "SELECT * FROM nodes WHERE parent_id = ? ORDER BY position, created_at, id",
-            (row["id"],),
-        ).fetchall()
-        result["children"] = [
-            serialize_node(connection, child, aggregation, memo) for child in children
-        ]
-    return result
+    """Serialize one node (and optionally its subtree) from a single tree snapshot."""
+    return NodeTree.load(connection, aggregation).serialize(node_id, include_children)
+
+
+def node_response(
+    connection: sqlite3.Connection, node_id: str, status_code: int = 200
+) -> JSONResponse:
+    return JSONResponse(serialize_node(connection, node_id), status_code=status_code)
 
 
 def validate_node_hierarchy(connection: sqlite3.Connection) -> None:
@@ -871,18 +897,16 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/nodes")
-def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> list[dict[str, Any]]:
+def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> JSONResponse:
+    # Returned directly: the nested tree is already plain JSON data, and skipping
+    # response-model serialization is faster and has no nesting-depth limit.
     with connect() as connection:
         validate_node_hierarchy(connection)
-        roots = connection.execute(
-            "SELECT * FROM nodes WHERE parent_id IS NULL ORDER BY position, created_at, id"
-        ).fetchall()
-        memo: dict[str, float] = {}
-        return [serialize_node(connection, row, aggregation, memo) for row in roots]
+        return JSONResponse(NodeTree.load(connection, aggregation).roots())
 
 
 @app.post("/api/nodes", status_code=201)
-def create_node(payload: NodeCreate) -> dict[str, Any]:
+def create_node(payload: NodeCreate) -> JSONResponse:
     node_id = str(uuid.uuid4())
     now = utc_now()
     with connect() as connection:
@@ -935,15 +959,14 @@ def create_node(payload: NodeCreate) -> dict[str, Any]:
                 "parent_id": payload.parent_id,
             },
         )
-        row = get_node(connection, node_id)
-        return serialize_node(connection, row, "equal", {})
+        return node_response(connection, node_id, status_code=201)
 
 
 @app.get("/api/nodes/{node_id}")
 def read_node(node_id: str, aggregation: Literal["equal", "weighted"] = "equal") -> dict[str, Any]:
     with connect() as connection:
-        row = get_node(connection, node_id)
-        result = serialize_node(connection, row, aggregation, {}, include_children=False)
+        get_node(connection, node_id)
+        result = serialize_node(connection, node_id, aggregation, include_children=False)
         result["dependencies"] = [
             dict(item)
             for item in connection.execute(
@@ -956,13 +979,17 @@ def read_node(node_id: str, aggregation: Literal["equal", "weighted"] = "equal")
 
 
 @app.patch("/api/nodes/{node_id}")
-def update_node(node_id: str, payload: NodeUpdate) -> dict[str, Any]:
+def update_node(node_id: str, payload: NodeUpdate) -> JSONResponse:
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=400, detail="No fields provided")
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         current = get_node(connection, node_id)
+        final_start = changes.get("start_date", current["start_date"])
+        final_due = changes.get("due_date", current["due_date"])
+        if ({"start_date", "due_date"} & changes.keys()) and final_start and final_due and final_start > final_due:
+            raise HTTPException(status_code=422, detail="Start date cannot be after the due date")
         if "parent_id" in changes:
             parent_id = changes["parent_id"]
             if parent_id is not None:
@@ -1063,8 +1090,7 @@ def update_node(node_id: str, payload: NodeUpdate) -> dict[str, Any]:
                         "UPDATE nodes SET position = ? WHERE id = ?",
                         (position, sibling["id"]),
                     )
-        row = get_node(connection, node_id)
-        return serialize_node(connection, row, "equal", {})
+        return node_response(connection, node_id)
 
 
 @app.delete("/api/nodes/{node_id}", status_code=204)
@@ -1072,12 +1098,14 @@ def delete_node(node_id: str) -> Response:
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         node = get_node(connection, node_id)
+        snapshot = _subtree_snapshot(connection, node_id)
         record_event(
             connection,
             node_id,
             node["title"],
             "node.deleted",
-            to_value={"subtree_root": node_id},
+            from_value=snapshot,
+            to_value={"subtree_root": node_id, "node_count": len(snapshot["nodes"])},
         )
         connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
     return Response(status_code=204)
@@ -1219,6 +1247,433 @@ def remove_dependency(
             from_value={"target_id": target_id, "target_title": target["title"], "kind": kind},
         )
     return Response(status_code=204)
+
+
+# --------------------------------------------------------------------------
+# Trash: deleted subtrees are snapshotted in their node.deleted event so they
+# can be restored with their original IDs, dependencies and history.
+# --------------------------------------------------------------------------
+NODE_COLUMNS = (
+    "id", "title", "description", "node_type", "parent_id", "position", "status",
+    "progress_override", "priority", "start_date", "due_date", "tags", "notes",
+    "attachments", "metadata", "canvas_x", "canvas_y", "created_at", "updated_at",
+)
+TRASH_RETENTION_DAYS = 30
+
+
+def _subtree_snapshot(connection: sqlite3.Connection, node_id: str) -> dict[str, Any]:
+    tree = NodeTree.load(connection)
+    ids = tree.subtree_ids(node_id)  # pre-order: parents precede children
+    placeholders = ",".join("?" for _ in ids)
+    dependencies = [
+        dict(row)
+        for row in connection.execute(
+            f"""SELECT source_id, target_id, kind, created_at FROM dependencies
+                WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})""",
+            (*ids, *ids),
+        )
+    ]
+    events = {
+        row["id"]: row["node_id"]
+        for row in connection.execute(
+            f"SELECT id, node_id FROM events WHERE node_id IN ({placeholders})", ids
+        )
+    }
+    return {
+        "nodes": [{column: tree.rows[item][column] for column in NODE_COLUMNS} for item in ids],
+        "dependencies": dependencies,
+        "events": events,
+    }
+
+
+def _trash_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=TRASH_RETENTION_DAYS)).isoformat()
+    return connection.execute(
+        """SELECT * FROM events WHERE event_type = 'node.deleted' AND created_at >= ?
+           AND from_value IS NOT NULL ORDER BY created_at DESC LIMIT 200""",
+        (cutoff,),
+    ).fetchall()
+
+
+@app.get("/api/trash")
+def list_trash() -> list[dict[str, Any]]:
+    with connect() as connection:
+        existing = {row["id"] for row in connection.execute("SELECT id FROM nodes")}
+        items = []
+        for row in _trash_rows(connection):
+            snapshot = json_value(row["from_value"])
+            if not isinstance(snapshot, dict) or not snapshot.get("nodes"):
+                continue
+            root = snapshot["nodes"][0]
+            if root["id"] in existing:
+                continue  # already restored
+            items.append({
+                "event_id": row["id"],
+                "node_id": root["id"],
+                "title": row["node_title"],
+                "node_count": len(snapshot["nodes"]),
+                "was_project": root["parent_id"] is None,
+                "parent_exists": root["parent_id"] in existing,
+                "deleted_at": row["created_at"],
+            })
+            if len(items) >= 50:
+                break
+        return items
+
+
+@app.post("/api/trash/{event_id}/restore")
+def restore_from_trash(event_id: str) -> dict[str, Any]:
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        event = connection.execute(
+            "SELECT * FROM events WHERE id = ? AND event_type = 'node.deleted'", (event_id,)
+        ).fetchone()
+        if event is None or event["from_value"] is None:
+            raise HTTPException(status_code=404, detail="Deleted item not found")
+        snapshot = json_value(event["from_value"])
+        nodes = snapshot.get("nodes") if isinstance(snapshot, dict) else None
+        if not nodes:
+            raise HTTPException(status_code=404, detail="Deleted item cannot be restored")
+        ids = [item["id"] for item in nodes]
+        placeholders = ",".join("?" for _ in ids)
+        if connection.execute(f"SELECT 1 FROM nodes WHERE id IN ({placeholders})", ids).fetchone():
+            raise HTTPException(status_code=409, detail="This item has already been restored")
+
+        root = dict(nodes[0])
+        if root["parent_id"] is not None and connection.execute(
+            "SELECT 1 FROM nodes WHERE id = ?", (root["parent_id"],)
+        ).fetchone() is None:
+            root["parent_id"] = None  # original parent is gone: restore as a project
+        now = utc_now()
+        for index, item in enumerate([root, *nodes[1:]]):
+            values = {column: item.get(column) for column in NODE_COLUMNS}
+            if index == 0:
+                values["updated_at"] = now
+            connection.execute(
+                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
+                tuple(values[column] for column in NODE_COLUMNS),
+            )
+        _renumber_siblings(connection, root["parent_id"], prefer_id=root["id"], prefer_position=root["position"])
+        restored_dependencies = 0
+        for dependency in snapshot.get("dependencies", []):
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO dependencies (source_id, target_id, kind, created_at)
+                   SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)
+                   AND EXISTS (SELECT 1 FROM nodes WHERE id = ?)""",
+                (
+                    dependency["source_id"], dependency["target_id"], dependency["kind"],
+                    dependency["created_at"], dependency["source_id"], dependency["target_id"],
+                ),
+            )
+            restored_dependencies += cursor.rowcount
+        links = dict(snapshot.get("events", {}))
+        links[event_id] = root["id"]
+        for linked_event_id, node_id in links.items():
+            connection.execute(
+                "UPDATE events SET node_id = ? WHERE id = ? AND node_id IS NULL",
+                (node_id, linked_event_id),
+            )
+        record_event(
+            connection,
+            root["id"],
+            root["title"],
+            "node.restored",
+            to_value={"deleted_event_id": event_id, "node_count": len(nodes)},
+        )
+        return {
+            "id": root["id"],
+            "project_id": NodeTree.load(connection).project_of(root["id"]),
+            "nodes_restored": len(nodes),
+            "dependencies_restored": restored_dependencies,
+        }
+
+
+def _renumber_siblings(
+    connection: sqlite3.Connection,
+    parent_id: str | None,
+    prefer_id: str | None = None,
+    prefer_position: int | None = None,
+) -> None:
+    sibling_ids = [
+        row["id"]
+        for row in connection.execute(
+            f"SELECT id FROM nodes WHERE parent_id IS ? {NODE_ORDER}", (parent_id,)
+        )
+    ]
+    if prefer_id in sibling_ids and prefer_position is not None:
+        sibling_ids.remove(prefer_id)
+        sibling_ids.insert(max(0, min(int(prefer_position), len(sibling_ids))), prefer_id)
+    for position, sibling_id in enumerate(sibling_ids):
+        connection.execute("UPDATE nodes SET position = ? WHERE id = ?", (position, sibling_id))
+
+
+# --------------------------------------------------------------------------
+# Focus agenda: what needs attention across every project.
+# --------------------------------------------------------------------------
+OPEN_STATUSES = {"not_started", "in_progress", "blocked", "paused"}
+
+
+def _agenda_item(tree: NodeTree, row: sqlite3.Row) -> dict[str, Any]:
+    project_id = tree.project_of(row["id"])
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "status": row["status"],
+        "priority": row["priority"],
+        "due_date": row["due_date"],
+        "progress": tree.progress(row["id"]),
+        "project_id": project_id,
+        "project_title": tree.rows[project_id]["title"],
+        "path": " / ".join(tree.path(row["id"])[1:-1]),
+    }
+
+
+def _local_day(timestamp: str, offset: timedelta) -> date | None:
+    try:
+        return (datetime.fromisoformat(timestamp) - offset).date()
+    except ValueError:
+        return None
+
+
+@app.get("/api/agenda")
+def agenda(
+    today: str | None = Query(default=None, max_length=10),
+    days: int = Query(default=7, ge=1, le=90),
+    tz_offset: int = Query(default=0, ge=-840, le=840, description="JavaScript getTimezoneOffset() minutes"),
+    aggregation: Literal["equal", "weighted"] = "equal",
+) -> dict[str, Any]:
+    offset = timedelta(minutes=tz_offset)
+    try:
+        current = date.fromisoformat(today) if today else (datetime.now(timezone.utc) - offset).date()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="today must use the YYYY-MM-DD format") from exc
+    horizon = current + timedelta(days=days)
+
+    with connect() as connection:
+        tree = NodeTree.load(connection, aggregation)
+        overdue, due_soon, in_progress, blocked = [], [], [], []
+        for row in tree.rows.values():
+            if row["status"] not in OPEN_STATUSES:
+                continue
+            try:
+                due = date.fromisoformat(row["due_date"]) if row["due_date"] else None
+            except ValueError:
+                due = None
+            if due is not None and due < current:
+                overdue.append(_agenda_item(tree, row))
+            elif due is not None and due <= horizon:
+                due_soon.append(_agenda_item(tree, row))
+            elif row["status"] == "in_progress":
+                in_progress.append(_agenda_item(tree, row))
+            if row["status"] == "blocked":
+                blocked.append(_agenda_item(tree, row))
+
+        def by_due(item: dict[str, Any]) -> tuple:
+            return (item["due_date"] or "9999-12-31", -item["priority"], item["title"].lower())
+
+        def by_priority(item: dict[str, Any]) -> tuple:
+            return (-item["priority"], item["due_date"] or "9999-12-31", item["title"].lower())
+
+        week_start = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        completed_this_week = connection.execute(
+            """SELECT COUNT(*) FROM events WHERE event_type = 'status.changed'
+               AND to_value = '"completed"' AND created_at >= ?""",
+            (week_start,),
+        ).fetchone()[0]
+        recent = []
+        for row in connection.execute(
+            "SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT 12"
+        ):
+            node_id = row["node_id"] if row["node_id"] in tree.rows else None
+            recent.append({
+                "id": row["id"],
+                "node_id": node_id,
+                "project_id": tree.project_of(node_id) if node_id else None,
+                "node_title": row["node_title"],
+                "event_type": row["event_type"],
+                "to_value": json_value(row["to_value"]),
+                "created_at": row["created_at"],
+            })
+
+        streak_start = (datetime.now(timezone.utc) - timedelta(days=400)).isoformat()
+        active_days = {
+            day
+            for (created_at,) in connection.execute(
+                "SELECT created_at FROM events WHERE created_at >= ?", (streak_start,)
+            )
+            if (day := _local_day(created_at, offset)) is not None
+        }
+        streak = 0
+        cursor_day = current if current in active_days else current - timedelta(days=1)
+        while cursor_day in active_days:
+            streak += 1
+            cursor_day -= timedelta(days=1)
+
+    open_nodes = sum(1 for row in tree.rows.values() if row["status"] in OPEN_STATUSES)
+    return {
+        "today": current.isoformat(),
+        "horizon": horizon.isoformat(),
+        "overdue": sorted(overdue, key=by_due),
+        "due_soon": sorted(due_soon, key=by_due),
+        "in_progress": sorted(in_progress, key=by_priority)[:20],
+        "blocked": sorted(blocked, key=by_priority)[:20],
+        "recent_activity": recent,
+        "stats": {
+            "projects": len(tree.children.get(None, [])),
+            "open": open_nodes,
+            "in_progress": sum(1 for row in tree.rows.values() if row["status"] == "in_progress"),
+            "completed": sum(1 for row in tree.rows.values() if row["status"] == "completed"),
+            "overdue": len(overdue),
+            "completed_this_week": completed_this_week,
+            "streak_days": streak,
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# Export / import: own your data in a portable JSON file.
+# --------------------------------------------------------------------------
+EXPORT_FORMAT = "disclosure-export"
+EXPORT_VERSION = 1
+
+
+@app.get("/api/export")
+def export_data(include_history: bool = True) -> JSONResponse:
+    with connect() as connection:
+        tree = NodeTree.load(connection)
+        nodes = []
+        for row in tree.rows.values():
+            item = tree.serialize_row(row)
+            item.pop("dependency_count")
+            item.pop("progress")
+            nodes.append(item)
+        dependencies = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT source_id, target_id, kind, created_at FROM dependencies ORDER BY created_at"
+            )
+        ]
+        history = []
+        if include_history:
+            history = [
+                {
+                    "id": row["id"],
+                    "node_id": row["node_id"],
+                    "node_title": row["node_title"],
+                    "event_type": row["event_type"],
+                    "from_value": json_value(row["from_value"]) if row["event_type"] != "node.deleted" else None,
+                    "to_value": json_value(row["to_value"]),
+                    "note": row["note"],
+                    "created_at": row["created_at"],
+                }
+                for row in connection.execute("SELECT * FROM events ORDER BY created_at, id")
+            ]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return JSONResponse(
+        {
+            "format": EXPORT_FORMAT,
+            "version": EXPORT_VERSION,
+            "exported_at": utc_now(),
+            "nodes": nodes,
+            "dependencies": dependencies,
+            "events": history,
+        },
+        headers={"Content-Disposition": f'attachment; filename="disclosure-export-{stamp}.json"'},
+    )
+
+
+class ImportNode(NodeCreate):
+    id: str = Field(min_length=1, max_length=200)
+
+
+class ImportDependency(BaseModel):
+    source_id: str = Field(min_length=1, max_length=200)
+    target_id: str = Field(min_length=1, max_length=200)
+    kind: Literal["depends_on", "blocks", "related"] = "depends_on"
+
+
+class ImportPayload(BaseModel):
+    format: str | None = None
+    nodes: list[ImportNode] = Field(min_length=1, max_length=20000)
+    dependencies: list[ImportDependency] = Field(default_factory=list, max_length=50000)
+
+
+@app.post("/api/import", status_code=201)
+def import_data(payload: ImportPayload) -> dict[str, Any]:
+    """Import projects from an export as new copies (fresh IDs, appended as projects)."""
+    if payload.format not in (None, EXPORT_FORMAT):
+        raise HTTPException(status_code=400, detail="Unsupported import format")
+    by_id: dict[str, ImportNode] = {}
+    for node in payload.nodes:
+        if node.id in by_id:
+            raise HTTPException(status_code=400, detail="Import contains duplicate node IDs")
+        by_id[node.id] = node
+    children: dict[str | None, list[ImportNode]] = {}
+    for node in payload.nodes:
+        parent = node.parent_id if node.parent_id in by_id else None
+        if node.parent_id is not None and node.parent_id not in by_id:
+            raise HTTPException(status_code=400, detail="Import references a parent that is not included")
+        children.setdefault(parent, []).append(node)
+    for siblings in children.values():
+        siblings.sort(key=lambda item: (item.position if item.position is not None else 0))
+    ordered: list[ImportNode] = []
+    stack = list(reversed(children.get(None, [])))
+    while stack:
+        node = stack.pop()
+        ordered.append(node)
+        stack.extend(reversed(children.get(node.id, [])))
+    if len(ordered) != len(payload.nodes):
+        raise HTTPException(status_code=400, detail="Import hierarchy contains a cycle")
+
+    id_map = {node.id: str(uuid.uuid4()) for node in ordered}
+    now = utc_now()
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        next_root = connection.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id IS NULL"
+        ).fetchone()[0]
+        positions: dict[str | None, int] = {}
+        for node in ordered:
+            parent = id_map.get(node.parent_id) if node.parent_id else None
+            if parent is None:
+                position = next_root
+                next_root += 1
+            else:
+                position = positions.get(parent, 0)
+                positions[parent] = position + 1
+            connection.execute(
+                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
+                (
+                    id_map[node.id], node.title.strip(), node.description, node.node_type, parent,
+                    position, node.status, node.progress_override, node.priority, node.start_date,
+                    node.due_date, encode(node.tags), node.notes, encode(node.attachments),
+                    encode(node.metadata), None, None, now, now,
+                ),
+            )
+            record_event(
+                connection, id_map[node.id], node.title.strip(), "node.created",
+                to_value={"title": node.title.strip(), "parent_id": parent}, note="imported",
+            )
+        imported_dependencies = skipped = 0
+        for dependency in payload.dependencies:
+            source = id_map.get(dependency.source_id)
+            target = id_map.get(dependency.target_id)
+            if source is None or target is None or source == target or (
+                dependency.kind == "depends_on" and is_dependency_reachable(connection, target, source)
+            ):
+                skipped += 1
+                continue
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO dependencies (source_id,target_id,kind,created_at) VALUES (?,?,?,?)",
+                (source, target, dependency.kind, now),
+            )
+            imported_dependencies += cursor.rowcount
+    return {
+        "projects": [id_map[node.id] for node in children.get(None, [])],
+        "nodes_imported": len(ordered),
+        "dependencies_imported": imported_dependencies,
+        "dependencies_skipped": skipped,
+    }
 
 
 @app.get("/")

@@ -8,6 +8,10 @@ const VERTICAL_GAP = 68;
 const MAP_MARGIN = 64;
 const PROJECT_PREFERENCE_KEY = "disclosure-project";
 const AGGREGATION_PREFERENCE_KEY = "disclosure-aggregation";
+const FOCUS_COLLAPSED_KEY = "disclosure-focus-collapsed";
+const SEARCH_DEBOUNCE_MS = 120;
+const DETAILS_DEBOUNCE_MS = 70;
+const FOCUS_GROUPS = ["overdue", "due_soon", "in_progress", "blocked"];
 const statusNames = {
   not_started: "Not started",
   in_progress: "In progress",
@@ -47,6 +51,7 @@ const state = {
   viewportSize: null,
   gesture: null,
   undoStack: [],
+  agenda: null,
 };
 const $ = (selector) => document.querySelector(selector);
 const svg = $("#project-map");
@@ -55,6 +60,21 @@ const panel = $("#detail-panel");
 const nodeDialog = $("#node-dialog");
 let toastTimer;
 let csrfToken = "";
+let searchTimer;
+let detailsTimer;
+let detailsRequest = 0;
+
+function errorMessage(body, status) {
+  const detail = body?.detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => {
+      const field = Array.isArray(item.loc) ? item.loc.filter((part) => part !== "body").join(".") : "";
+      const message = String(item.msg || "Invalid value").replace(/^Value error, /, "");
+      return field ? `${field.replaceAll("_", " ")}: ${message}` : message;
+    }).join("; ");
+  }
+  return detail || `Request failed (${status})`;
+}
 
 async function request(path, options = {}) {
   const method = (options.method || "GET").toUpperCase();
@@ -72,7 +92,7 @@ async function request(path, options = {}) {
   }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail || `Request failed (${response.status})`);
+    throw new Error(errorMessage(body, response.status));
   }
   if (response.status === 204) return null;
   return response.json();
@@ -86,7 +106,7 @@ async function authRequest(path, options = {}) {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail || `Request failed (${response.status})`);
+    throw new Error(errorMessage(body, response.status));
   }
   if (response.status === 204) return null;
   return response.json();
@@ -287,9 +307,77 @@ function renderProjects() {
 
 function renderOverview() {
   const nodes = flatten();
+  const stats = state.agenda?.stats;
   $("#goal-count").textContent = state.roots.length;
   $("#active-count").textContent = nodes.filter((node) => node.status === "in_progress").length;
-  $("#complete-count").textContent = nodes.filter((node) => node.status === "completed").length;
+  $("#complete-count").textContent = stats?.completed_this_week ?? 0;
+  $("#streak-count").textContent = stats?.streak_days ?? 0;
+}
+
+function localToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function relativeDue(dueDate) {
+  if (!dueDate) return "";
+  const [year, month, day] = dueDate.split("-").map(Number);
+  const due = new Date(year, month - 1, day);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const days = Math.round((due - today) / 86400000);
+  if (days === 0) return "today";
+  if (days === 1) return "tomorrow";
+  if (days === -1) return "yesterday";
+  return days < 0 ? `${-days}d late` : `in ${days}d`;
+}
+
+async function loadAgenda() {
+  const params = new URLSearchParams({
+    today: localToday(),
+    tz_offset: String(new Date().getTimezoneOffset()),
+    aggregation: state.aggregation,
+  });
+  try {
+    state.agenda = await request(`/agenda?${params}`);
+  } catch {
+    state.agenda = null;
+  }
+}
+
+function renderFocus() {
+  const agenda = state.agenda;
+  for (const group of FOCUS_GROUPS) {
+    const items = agenda?.[group] || [];
+    const count = $(`#focus-count-${group}`);
+    count.textContent = items.length;
+    count.toggleAttribute("data-zero", items.length === 0);
+    $(`#focus-${group}`).innerHTML = items.length
+      ? items.slice(0, 12).map((item) => {
+        const where = item.id === item.project_id
+          ? "Project"
+          : [item.project_title, item.path].filter(Boolean).join(" / ");
+        const due = item.due_date ? relativeDue(item.due_date) : `${Math.round(item.progress)}%`;
+        return `<li><button type="button" class="focus-item" data-project-id="${escapeHtml(item.project_id)}" data-node-id="${escapeHtml(item.id)}" title="${escapeHtml(`${where} / ${item.title}`)}"><span class="focus-item-title">${escapeHtml(item.title)}</span><span class="focus-item-meta"><span>${escapeHtml(where)}</span><span class="focus-item-due">${escapeHtml(due)}</span></span></button></li>`;
+      }).join("")
+      : `<li class="focus-empty">${group === "overdue" ? "Nothing overdue. Nice." : "Nothing here."}</li>`;
+  }
+}
+
+function setFocusCollapsed(collapsed) {
+  $("#focus-panel").classList.toggle("collapsed", collapsed);
+  $("#focus-toggle").textContent = collapsed ? "Show" : "Hide";
+  $("#focus-toggle").setAttribute("aria-expanded", String(!collapsed));
+  localStorage.setItem(FOCUS_COLLAPSED_KEY, collapsed ? "1" : "0");
+}
+
+function openNode(projectId, nodeId) {
+  if (projectId && projectId !== state.projectId) selectProject(projectId, nodeId);
+  else selectNode(nodeId);
+  window.requestAnimationFrame(() => {
+    centerSelectedNode();
+    $("#project-map-container").scrollIntoView({ behavior: "smooth", block: "center" });
+  });
 }
 
 function layoutBounds() {
@@ -433,6 +521,7 @@ function renderMap() {
 function render() {
   renderProjects();
   renderOverview();
+  renderFocus();
   renderMap();
   $("#center-selected").disabled = !state.selectedId;
   const aggregationButton = $("#aggregation-toggle");
@@ -447,7 +536,11 @@ function renderPlaceholder(message = "Select a block to see its details, progres
 
 async function refresh() {
   try {
-    state.roots = await request(`/nodes?aggregation=${state.aggregation}`);
+    const [roots] = await Promise.all([
+      request(`/nodes?aggregation=${state.aggregation}`),
+      loadAgenda(),
+    ]);
+    state.roots = roots;
     if (!Array.isArray(state.roots)) throw new Error("The project list returned an invalid hierarchy.");
     const hierarchyIndexes = new Map();
     const nodesById = new Map();
@@ -493,12 +586,31 @@ async function refresh() {
   }
 }
 
-function selectNode(id) {
+function selectNode(id, { immediate = false } = {}) {
+  if (!id) return;
   state.selectedId = id;
   $("#center-selected").disabled = false;
   world.querySelectorAll(".map-node.selected").forEach((node) => node.classList.remove("selected"));
-  world.querySelector(`[data-node-id="${CSS.escape(id)}"]`)?.classList.add("selected");
-  showDetails(id);
+  world.querySelector(`.map-node[data-node-id="${CSS.escape(id)}"]`)?.classList.add("selected");
+  // Debounce detail loading so rapid keyboard navigation stays smooth.
+  clearTimeout(detailsTimer);
+  if (immediate) showDetails(id);
+  else detailsTimer = setTimeout(() => showDetails(id), DETAILS_DEBOUNCE_MS);
+}
+
+function ensureNodeVisible(id) {
+  const point = state.layout?.positions.get(id);
+  if (!point) return;
+  const size = svgSize();
+  const left = state.panX + point.x * state.zoom;
+  const top = state.panY + point.y * state.zoom;
+  const right = left + NODE_WIDTH * state.zoom;
+  const bottom = top + NODE_HEIGHT * state.zoom;
+  const pad = 24;
+  if (left >= pad && top >= pad && right <= size.width - pad && bottom <= size.height - pad) return;
+  state.panX = size.width / 2 - (point.x + NODE_WIDTH / 2) * state.zoom;
+  state.panY = size.height / 2 - (point.y + NODE_HEIGHT / 2) * state.zoom;
+  applyWorldTransform();
 }
 
 function centerSelectedNode() {
@@ -542,11 +654,13 @@ function prettyEvent(event) {
 }
 
 async function showDetails(id) {
+  const token = ++detailsRequest;
   try {
     const [node, history] = await Promise.all([
       request(`/nodes/${id}?aggregation=${state.aggregation}`),
       request(`/nodes/${id}/history`),
     ]);
+    if (token !== detailsRequest) return; // a newer selection superseded this one
     const children = findNode(id)?.children || [];
     const siblings = node.parent_id ? (findNode(node.parent_id)?.children || []) : state.roots;
     const siblingIndex = siblings.findIndex((item) => item.id === node.id);
@@ -557,6 +671,9 @@ async function showDetails(id) {
       : '<p class="detail-description detail-description-empty">No description yet. Add one with Edit details.</p>';
     panel.innerHTML = `<div class="detail-header"><div><p class="detail-type">${escapeHtml(root ? "PROJECT ROOT" : node.node_type)} · PRIORITY ${node.priority}</p><h3 class="detail-title">${escapeHtml(node.title)}</h3></div><div class="detail-actions"><button class="icon-button" id="edit-node" title="Edit block" aria-label="Edit details">✎</button></div></div>
       ${description}
+      <div class="quick-actions">${node.status === "completed"
+        ? '<button id="quick-complete" class="button button-quiet" title="Reopen (C)">↺ Reopen</button>'
+        : '<button id="quick-complete" class="button button-complete" title="Mark complete (C)">✓ Mark complete</button>'}${node.status !== "in_progress" && node.status !== "completed" ? '<button id="quick-start" class="button button-quiet">▶ Start</button>' : ""}</div>
       ${node.notes ? `<div class="detail-notes"><span class="detail-field-label">NOTES</span><p>${escapeHtml(node.notes)}</p></div>` : ""}
       <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><progress class="detail-progress-bar" value="${Math.round(node.progress)}" max="100" aria-label="Node progress"></progress><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
       <div class="detail-grid"><div><div class="detail-field-label">STATUS</div><select id="status-select" class="detail-status-select">${Object.entries(statusNames).map(([value, name]) => `<option value="${value}" ${node.status === value ? "selected" : ""}>${name}</option>`).join("")}</select></div><div><div class="detail-field-label">START</div><div class="detail-field-value">${node.start_date ? escapeHtml(node.start_date) : "Not set"}</div></div><div><div class="detail-field-label">DEADLINE</div><div class="detail-field-value">${node.due_date ? escapeHtml(node.due_date) : "Not set"}</div></div><div><div class="detail-field-label">TAGS</div><div class="tag-list">${node.tags.length ? node.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="detail-field-value">None</span>'}</div></div></div>
@@ -567,6 +684,8 @@ async function showDetails(id) {
       <div class="detail-add-actions"><button id="add-child" class="button button-quiet">＋ Child</button><button id="add-sibling" class="button button-quiet" ${root ? "disabled" : ""}>＋ Sibling</button><button id="add-branch" class="button button-quiet">＋ Branch</button></div>`;
 
     $("#edit-node").addEventListener("click", () => openNodeDialog({ mode: "edit", node }));
+    $("#quick-complete").addEventListener("click", () => toggleComplete(id));
+    $("#quick-start")?.addEventListener("click", () => updateNode({ status: "in_progress" }, id));
     $("#add-child").addEventListener("click", () => openNodeDialog({ mode: "block", anchorId: id, placement: "child" }));
     $("#detail-add-child").addEventListener("click", () => openNodeDialog({ mode: "block", anchorId: id, placement: "child" }));
     $("#add-sibling").addEventListener("click", () => {
@@ -588,6 +707,9 @@ async function showDetails(id) {
       if (!confirm(message)) return;
       try {
         await request(`/nodes/${id}`, { method: "DELETE" });
+        const trash = await request("/trash").catch(() => []);
+        const entry = trash.find((item) => item.node_id === id);
+        if (entry) recordUndo({ kind: "restore", eventId: entry.event_id, id, wasProject: root });
         if (root) {
           state.projectId = state.roots.find((item) => item.id !== id)?.id || null;
           localStorage.setItem(PROJECT_PREFERENCE_KEY, state.projectId || "");
@@ -597,7 +719,7 @@ async function showDetails(id) {
         }
         state.fitPending = true;
         await refresh();
-        toast(root ? "Project deleted" : "Block deleted");
+        toast(root ? "Project deleted — Ctrl+Z to undo" : "Block deleted — Ctrl+Z to undo");
       } catch (error) {
         toast(error.message);
       }
@@ -751,6 +873,11 @@ async function undoLatest() {
       } else {
         state.selectedId = state.projectId;
       }
+    } else if (action.kind === "restore") {
+      const restored = await request(`/trash/${action.eventId}/restore`, { method: "POST" });
+      state.projectId = restored.project_id;
+      localStorage.setItem(PROJECT_PREFERENCE_KEY, state.projectId);
+      state.selectedId = restored.id;
     } else {
       await request(`/nodes/${action.id}`, { method: "PATCH", body: JSON.stringify(action.changes) });
       state.selectedId = action.id;
@@ -758,7 +885,7 @@ async function undoLatest() {
     state.undoStack.pop();
     state.fitPending = true;
     await refresh();
-    toast("Last map change undone");
+    toast(action.kind === "restore" ? "Restored" : "Last change undone");
   } catch (error) {
     toast(error.message);
   }
@@ -957,17 +1084,25 @@ function resetProjectLayout() {
     .catch((error) => toast(error.message));
 }
 
-function selectProject(id) {
+function selectProject(id, selectedId = null) {
   state.projectId = id || null;
-  state.selectedId = state.projectId;
+  state.selectedId = selectedId || state.projectId;
   state.query = "";
   $("#map-search").value = "";
   state.collapsed.clear();
   state.fitPending = true;
   localStorage.setItem(PROJECT_PREFERENCE_KEY, state.projectId || "");
   render();
-  if (state.selectedId) showDetails(state.selectedId);
+  if (state.selectedId) selectNode(state.selectedId, { immediate: true });
   else renderPlaceholder("Create a project to begin.");
+}
+
+async function toggleComplete(id = state.selectedId) {
+  const node = findNode(id);
+  if (!node) return;
+  const status = node.status === "completed" ? "in_progress" : "completed";
+  await updateNode({ status }, id);
+  toast(status === "completed" ? `✓ "${node.title}" completed` : `"${node.title}" reopened`);
 }
 
 $("#top-new-project").addEventListener("click", () => openNodeDialog({ mode: "project" }));
@@ -987,8 +1122,25 @@ $("#zoom-out").addEventListener("click", () => zoomAt(state.zoom / 1.2));
 $("#fit-map").addEventListener("click", fitMap);
 $("#center-selected").addEventListener("click", centerSelectedNode);
 $("#map-search").addEventListener("input", (event) => {
-  state.query = event.target.value.trim();
-  renderMap();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    state.query = event.target.value.trim();
+    renderMap();
+  }, SEARCH_DEBOUNCE_MS);
+});
+$("#map-search").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.target.value = "";
+    state.query = "";
+    renderMap();
+    event.target.blur();
+  } else if (event.key === "Enter") {
+    clearTimeout(searchTimer);
+    state.query = event.target.value.trim();
+    renderMap();
+    const first = currentProjectNodes().find((node) => state.query && nodeMatches(node));
+    if (first) { selectNode(first.id, { immediate: true }); ensureNodeVisible(first.id); }
+  }
 });
 $("#aggregation-toggle").addEventListener("click", async () => {
   state.aggregation = state.aggregation === "equal" ? "weighted" : "equal";
@@ -1040,15 +1192,194 @@ window.addEventListener("resize", () => {
     applyWorldTransform();
   }
 });
+function isTyping(target) {
+  return target instanceof Element
+    && (target.matches("input, textarea, select, [contenteditable='true']") || Boolean(target.closest("dialog[open]")));
+}
+
+function navigateSelection(key) {
+  const hierarchy = state.hierarchyIndexes.get(state.projectId);
+  const current = findNode(state.selectedId);
+  if (!hierarchy || !current) return;
+  let targetId = null;
+  if (key === "ArrowUp") {
+    targetId = hierarchy.parentById.get(current.id);
+  } else if (key === "ArrowDown") {
+    if (state.collapsed.has(current.id)) {
+      state.collapsed.delete(current.id);
+      renderMap();
+    }
+    targetId = getVisibleChildren(current)[0]?.id;
+  } else {
+    const parentId = hierarchy.parentById.get(current.id);
+    const siblings = parentId ? getVisibleChildren(findNode(parentId)) : [];
+    const index = siblings.findIndex((item) => item.id === current.id);
+    const next = siblings[index + (key === "ArrowRight" ? 1 : -1)];
+    targetId = next?.id;
+  }
+  if (targetId) {
+    selectNode(targetId);
+    ensureNodeVisible(targetId);
+    world.querySelector(`.map-node[data-node-id="${CSS.escape(targetId)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function switchProject(step) {
+  if (state.roots.length < 2) return;
+  const index = state.roots.findIndex((root) => root.id === state.projectId);
+  const next = state.roots[(index + step + state.roots.length) % state.roots.length];
+  selectProject(next.id);
+}
+
 document.addEventListener("keydown", (event) => {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+  const key = event.key;
+  const modifier = event.metaKey || event.ctrlKey;
+  if (modifier && key.toLowerCase() === "k") {
     event.preventDefault();
     $("#map-search").focus();
+    $("#map-search").select();
+    return;
   }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z" && !event.target.matches("input,textarea,select")) {
+  if (modifier && key.toLowerCase() === "z" && !isTyping(event.target)) {
     event.preventDefault();
     undoLatest();
+    return;
+  }
+  if (modifier || event.altKey || isTyping(event.target)) return;
+  if ($(".app-shell").classList.contains("hidden")) return;
+  const hasSelection = Boolean(state.selectedId && findNode(state.selectedId));
+  const actions = {
+    "/": () => { $("#map-search").focus(); $("#map-search").select(); },
+    "?": () => $("#shortcuts-dialog").showModal(),
+    p: () => openNodeDialog({ mode: "project" }),
+    n: () => state.projectId && openNodeDialog({ mode: "block", anchorId: state.selectedId || state.projectId, placement: "child" }),
+    s: () => hasSelection && state.selectedId !== state.projectId
+      && openNodeDialog({ mode: "block", anchorId: state.selectedId, placement: "sibling" }),
+    e: () => hasSelection && openNodeDialog({ mode: "edit", node: findNode(state.selectedId) }),
+    c: () => hasSelection && toggleComplete(),
+    f: () => fitMap(),
+    ".": () => centerSelectedNode(),
+    "[": () => switchProject(-1),
+    "]": () => switchProject(1),
+    Delete: () => hasSelection && $("#delete-node")?.click(),
+    Backspace: () => hasSelection && $("#delete-node")?.click(),
+  };
+  const action = actions[key] || actions[key.toLowerCase()];
+  if (action) {
+    event.preventDefault();
+    action();
+  } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key) && hasSelection) {
+    event.preventDefault();
+    navigateSelection(key);
   }
 });
+
+// ------------------------------------------------------------ trash dialog
+async function openTrash() {
+  closeMenu();
+  const list = $("#trash-list");
+  list.innerHTML = '<li class="trash-empty">Loading…</li>';
+  $("#trash-dialog").showModal();
+  try {
+    const items = await request("/trash");
+    list.innerHTML = items.length
+      ? items.map((item) => `<li class="trash-item"><div><div class="trash-item-title">${escapeHtml(item.title)}</div><div class="trash-item-meta">${item.was_project ? "Project" : "Block"} · ${item.node_count} ${item.node_count === 1 ? "block" : "blocks"} · deleted ${escapeHtml(new Date(item.deleted_at).toLocaleString())}${!item.was_project && !item.parent_exists ? " · restores as project" : ""}</div></div><button type="button" class="button button-quiet restore-item" data-event-id="${escapeHtml(item.event_id)}">Restore</button></li>`).join("")
+      : '<li class="trash-empty">Nothing deleted recently.</li>';
+  } catch (error) {
+    list.innerHTML = `<li class="trash-empty">${escapeHtml(error.message)}</li>`;
+  }
+}
+
+$("#trash-list").addEventListener("click", async (event) => {
+  const button = event.target.closest(".restore-item");
+  if (!button) return;
+  button.disabled = true;
+  try {
+    const restored = await request(`/trash/${button.dataset.eventId}/restore`, { method: "POST" });
+    state.projectId = restored.project_id;
+    localStorage.setItem(PROJECT_PREFERENCE_KEY, state.projectId);
+    state.selectedId = restored.id;
+    state.fitPending = true;
+    state.undoStack = state.undoStack.filter((action) => action.eventId !== button.dataset.eventId);
+    $("#trash-dialog").close();
+    await refresh();
+    toast(`Restored ${restored.nodes_restored} ${restored.nodes_restored === 1 ? "block" : "blocks"}`);
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message);
+  }
+});
+
+// ------------------------------------------------------------ export / import
+function closeMenu() {
+  $("#data-menu").removeAttribute("open");
+}
+
+async function exportData() {
+  closeMenu();
+  try {
+    const response = await fetch(`${API}/export`, { credentials: "same-origin" });
+    if (response.status === 401) return showLoginScreen("Your session expired. Sign in again to continue.");
+    if (!response.ok) throw new Error(`Export failed (${response.status})`);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `disclosure-export-${localToday()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Export downloaded");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function importData(file) {
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const count = Array.isArray(data.nodes) ? data.nodes.length : 0;
+    if (!count) throw new Error("That file has no DISCLOSURE nodes to import.");
+    if (!confirm(`Import ${count} ${count === 1 ? "block" : "blocks"} as new project copies? Existing projects are not changed.`)) return;
+    const result = await request("/import", {
+      method: "POST",
+      body: JSON.stringify({ format: data.format, nodes: data.nodes, dependencies: data.dependencies || [] }),
+    });
+    if (result.projects[0]) {
+      state.projectId = result.projects[0];
+      state.selectedId = result.projects[0];
+      localStorage.setItem(PROJECT_PREFERENCE_KEY, state.projectId);
+      state.fitPending = true;
+    }
+    await refresh();
+    toast(`Imported ${result.nodes_imported} blocks into ${result.projects.length} ${result.projects.length === 1 ? "project" : "projects"}`);
+  } catch (error) {
+    toast(error instanceof SyntaxError ? "That file is not valid JSON." : error.message);
+  } finally {
+    $("#import-file").value = "";
+  }
+}
+
+$("#open-trash").addEventListener("click", openTrash);
+$("#close-trash").addEventListener("click", () => $("#trash-dialog").close());
+$("#export-data").addEventListener("click", exportData);
+$("#import-data").addEventListener("click", () => { closeMenu(); $("#import-file").click(); });
+$("#import-file").addEventListener("change", (event) => importData(event.target.files[0]));
+$("#open-shortcuts").addEventListener("click", () => { closeMenu(); $("#shortcuts-dialog").showModal(); });
+$("#close-shortcuts").addEventListener("click", () => $("#shortcuts-dialog").close());
+$("#logout").addEventListener("click", closeMenu);
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#data-menu")) closeMenu();
+});
+$("#focus-toggle").addEventListener("click", () => {
+  setFocusCollapsed(!$("#focus-panel").classList.contains("collapsed"));
+});
+$("#focus-body").addEventListener("click", (event) => {
+  const item = event.target.closest(".focus-item");
+  if (item) openNode(item.dataset.projectId, item.dataset.nodeId);
+});
+setFocusCollapsed(localStorage.getItem(FOCUS_COLLAPSED_KEY) === "1");
 
 bootstrapAuthentication();

@@ -2,6 +2,17 @@
 
 A private, local-first goal and progress tracker. The tracker is the source of truth; AI/ML and predictive features are intentionally out of scope until the deterministic core is established. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
 
+**Live deployment:** https://disclosure-production-43e97c22.up.railway.app
+
+## Daily use at a glance
+
+- **Today's focus:** the panel at the top collects *overdue*, *due in the next 7 days*, *in motion* and *blocked* blocks across every project. Click any item to jump straight to it on its map. The header shows projects, blocks in motion, blocks completed this week, and your current day streak (consecutive days with any recorded activity).
+- **Keyboard first:** press <kbd>?</kbd> in the app for the full list. Highlights: <kbd>/</kbd> search, <kbd>N</kbd> add child, <kbd>S</kbd> add sibling, <kbd>E</kbd> edit, <kbd>C</kbd> complete/reopen, arrow keys move around the tree, <kbd>[</kbd>/<kbd>]</kbd> switch project, <kbd>Del</kbd> delete, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.
+- **Nothing is lost by accident:** deleting a block or project moves it to **More → Recently deleted** for 30 days, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> restores it with its original IDs, children, dependencies and history.
+- **Own your data:** **More → Export data** downloads a JSON file of all projects, dependencies and history. **More → Import data** loads an export as new project copies, which is useful for moving between your local and hosted instances or for templates.
+- **Automatic backups:** a verified SQLite backup is taken at startup and every 24 hours, keeping the newest 14 (both configurable).
+- **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30 days) and each device keeps its own session, so signing in on your phone does not sign out your laptop.
+
 ## Run locally
 
 Requires Python 3.10+. From the project directory, run:
@@ -34,7 +45,19 @@ python3 -m uvicorn backend.main:app --reload --reload-dir backend --reload-dir f
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). SQLite data is stored in `data/goals.db` by default. Set `GOAL_TRACKER_DB` to choose another database path. Never commit `.env`, password hashes, session secrets, database files, or backups.
 
-Run tests with `pytest`.
+`run.sh` also accepts `PORT=8080 ./run.sh` (trusted origins follow the port automatically) and `NO_RELOAD=1 ./run.sh` for a lighter process without auto-reload.
+
+### Development commands
+
+```bash
+make install        # runtime + dev dependencies (pytest, httpx, pyflakes)
+make test           # lint + backend tests + frontend layout tests
+make backup         # create a verified backup now
+make backups        # list local backups
+make prune-backups  # delete backups beyond the retention count
+```
+
+CI (`.github/workflows/ci.yml`) runs the same checks on every push and pull request. Runtime dependencies live in `requirements.txt` (what Railway installs); test tooling lives in `requirements-dev.txt`.
 
 ## Environment variables
 
@@ -51,12 +74,17 @@ Run tests with `pytest`.
 | `SESSION_SECRET` | Yes | Random secret of at least 32 bytes, preferably at least 48 bytes. |
 | `ALLOWED_HOSTS` | Production | Comma-separated explicit hostnames; wildcard hosts are rejected. |
 | `TRUSTED_ORIGINS` | Production | Comma-separated exact HTTPS origins, for example `https://disclosure.example.com`; wildcard origins are rejected. |
+| `SESSION_TTL_HOURS` | No | Idle session lifetime, 1–720 hours; defaults to 168 (7 days). Active sessions renew automatically up to a 30-day absolute limit. |
+| `GOAL_TRACKER_AUTO_BACKUP_HOURS` | No | Interval for automatic verified backups; defaults to 24. `0` disables them. |
+| `GOAL_TRACKER_BACKUP_RETENTION` | No | Number of timestamped local backups to keep; defaults to 14. |
 
 S3 credentials are obtained through the standard AWS SDK credential chain (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables or an assigned role). Credentials are never stored in source code or printed by the backup command. Remote backup configuration is optional and is not required for application startup.
 
 Production startup validates the password hash, session secret, absolute database path, explicit allowed hosts, and environment name. API documentation is disabled in production. Cookies use `Secure` and `HttpOnly` protections in production.
 
 State-changing browser API requests validate a canonical trusted `Origin`, or the origin extracted from `Referer` when `Origin` is absent. If both headers are absent, the route's existing CSRF checks still apply; missing or invalid CSRF proof is rejected. Login attempts are reserved atomically in SQLite, with a one-hour per-IP window and a bounded 24-hour account-wide escalation window. A successful login clears the corresponding counters.
+
+Signing in rotates the session of the browser that signs in; other devices keep their sessions (at most 10 concurrent sessions, oldest revoked first). Sessions renew once half of their lifetime is used and never exceed 30 days from sign-in.
 
 ## Railway deployment
 
@@ -75,16 +103,20 @@ Railway environment variables and volume data are both required: neither should 
 
 ## Backup and restoration
 
-Create a verified SQLite online backup with the application stopped or running:
+The running application creates a verified backup at startup when the newest one is older than `GOAL_TRACKER_AUTO_BACKUP_HOURS`, re-checks hourly, prunes local copies beyond `GOAL_TRACKER_BACKUP_RETENTION`, and uploads each new backup to the remote bucket when one is configured. A backup failure is logged and never stops the app.
+
+Create a verified SQLite online backup manually with the application stopped or running:
 
 ```bash
 python3 -m backend.backup create
+python3 -m backend.backup list
+python3 -m backend.backup prune --keep 14
 python3 -m backend.backup verify /absolute/path/to/disclosure-backup.sqlite3
 ```
 
 The backup command uses SQLite's online backup API, so it includes committed data from a live WAL database; it never copies the active database file directly. It writes a timestamped, non-overwriting local backup to `GOAL_TRACKER_BACKUP_DIR` or a `backups/` directory beside the primary database, verifies its integrity, and restricts file permissions. If an S3-compatible bucket is configured, it then uploads the verified file with a SHA-256 checksum and conditional non-overwrite request. An upload failure is reported as an error while the verified local backup is retained.
 
-On Railway, `/data/backups` and `/data/goals.db` share the same persistent volume and are **not** independent disaster recovery. An independent copy is available only after configuring a separate S3-compatible bucket/account or service and successfully testing an upload. Remote backups are not scheduled automatically; run the backup command from an environment with the configured credentials.
+On Railway, `/data/backups` and `/data/goals.db` share the same persistent volume and are **not** independent disaster recovery. An independent copy is available only after configuring a separate S3-compatible bucket/account or service and successfully testing an upload. When a bucket and credentials are configured on the service, the automatic backups upload there too; the in-app **Export data** download is another quick off-site copy.
 
 ### Recovery workflow
 
@@ -119,12 +151,13 @@ Local SQLite database
 ```
 
 - **API:** FastAPI routes and Pydantic request/response validation in `backend/main.py`.
+- **Tree engine:** `backend/tree.py` loads the node table once per request and builds the hierarchy, progress and dependency counts in memory (a constant number of queries instead of several per node). Calculations are iterative, so deep trees never hit recursion limits.
 - **Persistence:** SQLite, with foreign-key enforcement and transactional hierarchy/dependency changes.
 - **UI:** Static, dependency-free frontend in `frontend/`; project workspaces render their existing node hierarchy as an interactive, top-down SVG tree.
 - **Layout:** A deterministic bottom-up subtree-width algorithm centers parents over their descendants and prevents sibling-subtree overlap. Legacy canvas-coordinate fields remain intact for data compatibility but do not determine tree positions.
 - **Authentication:** one configured Argon2id password hash, short-lived server-side sessions, HTTP-only session cookies, an independent CSRF token, and bounded login attempts. Passwords and session secrets never reach frontend JavaScript.
 - **Future modules:** analytics, AI suggestions, ML predictions, and graph analysis should consume tracker history and return recommendations. They must not update authoritative state without user approval.
-- **Local-first boundary:** no authentication, cloud sync, model calls, telemetry, or filesystem attachment reads in this initial version. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
+- **Local-first boundary:** single-password authentication only; no cloud sync, model calls, telemetry, or filesystem attachment reads. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
 
 ## Database schema
 
@@ -156,7 +189,14 @@ Dependencies are separate from containment. Each event references a node with `O
 
 ### Hierarchy and dependency model
 
-Nodes have unlimited depth and any number of children. Moving a node validates that it cannot become its own ancestor; deletion removes the selected subtree in one transaction. Parent progress is calculated recursively from child effective progress: equal-weight by default, or weighted by child priority. A node's optional `progress_override` takes precedence over aggregation. Child completion never automatically completes its parent. Status transitions are recorded independently from progress.
+Nodes have unlimited depth and any number of children. Moving a node validates that it cannot become its own ancestor; deletion removes the selected subtree in one transaction and stores a restorable snapshot in its `node.deleted` event. Effective progress is:
+
+1. the node's `progress_override`, when set;
+2. otherwise 100% when the node's status is `completed`;
+3. otherwise the average of its children's effective progress (equal-weight, or weighted by child priority), **ignoring cancelled children**;
+4. otherwise 0% for a leaf.
+
+Child completion never automatically changes its parent's status. Dates must use `YYYY-MM-DD`, and a start date cannot be after the due date.
 
 Dependency direction is `source_id` depends on `target_id` for `depends_on`; `blocks` and `related` are explicit, distinct edge types. Only prerequisite edges are cycle-checked.
 
@@ -180,6 +220,11 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `GET /api/nodes/{id}/history` | Return the append-only event history for a node. |
 | `POST /api/nodes/{id}/dependencies` | Add a typed dependency/relationship. |
 | `DELETE /api/nodes/{id}/dependencies/{target_id}?kind=...` | Remove a typed edge. |
+| `GET /api/agenda?today=YYYY-MM-DD&days=7&tz_offset=...` | Cross-project focus lists (overdue, due soon, in progress, blocked), recent activity, and stats (completed this week, day streak). |
+| `GET /api/trash` | Deleted subtrees from the last 30 days that can still be restored. |
+| `POST /api/trash/{event_id}/restore` | Restore a deleted subtree with its original IDs, dependencies and history links. |
+| `GET /api/export?include_history=true` | Download every node, dependency and event as JSON. |
+| `POST /api/import` | Import an export as new project copies with fresh IDs (16 MB limit; prerequisite cycles are skipped). |
 
 Status values are `not_started`, `in_progress`, `blocked`, `completed`, `paused`, and `cancelled`. Invalid values, missing IDs, invalid parent moves, and dependency cycles return explicit HTTP errors.
 
@@ -190,6 +235,7 @@ frontend/index.html       application shell and accessible controls
 frontend/styles.css       responsive layout and status/progress styling
 frontend/progress-map.css map, nodes, zoom and responsive styles
 frontend/disclosure-theme.css DISCLOSURE dark cinematic brand theme
+frontend/focus.css        focus agenda, actions menu, trash and shortcut dialogs
 frontend/progress-map.js  project selection, SVG tree, rendering and API interactions
 frontend/progress-map-layout.mjs hierarchy validation and deterministic tree layout
 ```
@@ -200,7 +246,7 @@ The DISCLOSURE interface uses a dark cinematic palette, restrained brass accents
 
 The UI uses SVG rather than React Flow: repository inspection found no React/React Flow dependency or frontend build system. This avoids replacing the existing stack. It provides pan, zoom, fit-to-view, branch collapse/expand, expand/collapse all, search, selected-node centering, drop-to-reparent, sibling reordering, and a detail panel. A bottom-up subtree-width algorithm allocates horizontal space according to each branch and uses consistent vertical levels. Only parent-child containment is drawn; dependency relationships remain separate and are shown in details.
 
-The Undo control reverses recent create, edit, reorder, and move actions during the current page session. Deletion remains confirmation-protected and is not undoable. Hierarchy and sibling-order changes persist in SQLite across restarts. Existing canvas-coordinate values are preserved but ignored by the deterministic tree layout.
+The Undo control reverses recent create, edit, reorder, move, and delete actions during the current page session. Deletion is confirmation-protected; deleted items can also be restored later from **Recently deleted**. Hierarchy and sibling-order changes persist in SQLite across restarts. Existing canvas-coordinate values are preserved but ignored by the deterministic tree layout.
 
 ### UI requirements and acceptance criteria
 
@@ -212,7 +258,7 @@ The Undo control reverses recent create, edit, reorder, and move actions during 
 | Progress and activity | Show aggregate progress and status; edit details; inspect timestamps and history. | Implemented |
 | Relationships | Draw containment only; show dependency links separately in the detail panel. | Implemented |
 | Layout and navigation | Layered auto layout, zoom/pan, fit-to-view, collapse/expand, and project-scoped search. | Implemented |
-| Undo and destructive actions | Undo recent non-delete map changes in the current page session; require confirmation for subtree deletion and retain history. | Implemented with deletion limitation |
+| Undo and destructive actions | Undo recent map changes, including deletes, in the current page session; require confirmation for subtree deletion; restore deleted subtrees for 30 days. | Implemented |
 | Local-first and compatible data | Keep records in local SQLite; migrate old databases additively without replacing existing nodes. | Implemented |
 | Responsive/accessibility | Responsive canvas/detail layout; keyboard-operable controls, focus styling, reduced-motion and forced-colors support. | Implemented |
 | Very large maps | Virtualize or incrementally render thousands of nodes. | Not implemented; performance not yet certified at that scale |
@@ -231,10 +277,7 @@ Interaction feedback is inline for load failures, empty projects/search results,
 
 ## Testing strategy
 
-- **Backend unit/API tests:** CRUD validation, nested hierarchy serialization, aggregation policies, status/progress history, move-cycle protection, subtree deletion history retention, dependency cycle checks, canvas-coordinate persistence, additive migration, and layout reset.
+- **Backend unit/API tests (`tests/test_tracker.py`, `tests/test_features.py`):** progress semantics, query-count regression, deep-tree handling, trash/restore, agenda grouping and streaks, export/import round trip, session renewal and multi-device sessions, scheduled backups and pruning, CRUD validation, nested hierarchy serialization, aggregation policies, status/progress history, move-cycle protection, subtree deletion history retention, dependency cycle checks, canvas-coordinate persistence, additive migration, and layout reset.
 - **Frontend checks:** Node layout tests cover empty, deep, uneven, large-sibling, collapsed, malformed, and wide trees; browser smoke tests cover selection/details, pan/zoom, branch controls, centering, and responsive positioning.
 - **Integration checks:** API operations against isolated temporary SQLite databases; verify transactions and event persistence.
 - **Future AI/ML evaluation:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.
-
-## The Deployed Project Link is 
-disclosure-production-43e97c22.up.railway.app

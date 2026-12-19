@@ -55,9 +55,10 @@ class JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        error_type = getattr(record, "error_type", None)
-        if error_type:
-            entry["error_type"] = error_type
+        for field in ("error_type", "error_code", "retrying", "max_completion_tokens"):
+            value = getattr(record, field, None)
+            if value is not None:
+                entry[field] = value
         return json.dumps(entry, separators=(",", ":"))
 
 
@@ -1698,6 +1699,48 @@ def _resolve_today(today: str | None, tz_offset: int) -> tuple[date, timedelta]:
     return current, offset
 
 
+class StatusChange(BaseModel):
+    id: str = Field(min_length=1, max_length=200)
+    status: Literal["not_started", "in_progress", "blocked", "completed", "paused", "cancelled"]
+
+
+class BulkStatusPayload(BaseModel):
+    changes: list[StatusChange] = Field(min_length=1, max_length=1000)
+    cascade: bool = False  # completing a block also completes its open sub-blocks
+
+
+@app.post("/api/bulk/status")
+def bulk_status(payload: BulkStatusPayload) -> dict[str, Any]:
+    """Change the status of many blocks in one transaction (checklist, bulk marking, undo)."""
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        tree = NodeTree.load(connection)
+        targets: dict[str, str] = {}
+        for change in payload.changes:
+            if change.id not in tree.rows:
+                raise HTTPException(status_code=404, detail="One of the blocks no longer exists")
+            targets[change.id] = change.status
+        if payload.cascade:
+            for change in payload.changes:
+                if change.status != "completed":
+                    continue
+                for descendant in tree.subtree_ids(change.id)[1:]:
+                    if descendant not in targets and tree.rows[descendant]["status"] in OPEN_STATUSES:
+                        targets[descendant] = "completed"
+        now = utc_now()
+        changed = []
+        note = "bulk update" if len(targets) > 1 else ""
+        for node_id, status in targets.items():
+            row = tree.rows[node_id]
+            if row["status"] == status:
+                continue
+            record_event(connection, node_id, row["title"], "status.changed",
+                         from_value=row["status"], to_value=status, note=note)
+            connection.execute("UPDATE nodes SET status = ?, updated_at = ? WHERE id = ?", (status, now, node_id))
+            changed.append({"id": node_id, "previous_status": row["status"], "status": status})
+    return {"changed": changed}
+
+
 @app.get("/api/insights")
 def insights_overview(
     today: str | None = Query(default=None, max_length=10),
@@ -1961,6 +2004,178 @@ def ai_review(payload: ReviewPayload) -> dict[str, Any]:
     for item in review["focus"]:
         item["project_id"] = tree.project_of(item["node_id"])
     return review
+
+
+class PlanRequest(BaseModel):
+    node_id: str | None = Field(default=None, max_length=200)  # plan under an existing block
+    title: str = Field(default="", max_length=300)
+    description: str = Field(default="", max_length=5000)
+    start_date: str | None = Field(default=None, max_length=10)
+    due_date: str | None = Field(default=None, max_length=10)
+    hours_per_week: float | None = Field(default=None, gt=0, le=168)
+    guidance: str = Field(default="", max_length=2000)
+    today: str | None = Field(default=None, max_length=10)
+
+
+@app.post("/api/ai/plan")
+def ai_plan(payload: PlanRequest) -> dict[str, Any]:
+    """Generate a complete phased plan for a new goal or an existing block. Never saves."""
+    current, _ = _resolve_today(payload.today, 0)
+    context: dict[str, Any] = {
+        "title": payload.title.strip(),
+        "description": payload.description.strip(),
+        "start_date": payload.start_date,
+        "due_date": payload.due_date,
+        "hours_per_week": payload.hours_per_week,
+        "guidance": payload.guidance.strip(),
+        "existing": [],
+    }
+    if payload.node_id:
+        with connect() as connection:
+            get_node(connection, payload.node_id)
+            tree = NodeTree.load(connection)
+        row = tree.rows[payload.node_id]
+        path = tree.path(payload.node_id)
+        context.update({
+            "title": context["title"] or row["title"],
+            "description": context["description"] or row["description"],
+            "start_date": context["start_date"] or row["start_date"],
+            "due_date": context["due_date"] or row["due_date"],
+            "path": " / ".join(path[:-1]),
+            "existing": [tree.rows[item]["title"] for item in tree.subtree_ids(payload.node_id)[1:]][:150],
+        })
+    if not context["title"]:
+        raise HTTPException(status_code=422, detail="Describe the goal to plan")
+    try:
+        return ai.generate_plan(context, current)
+    except ai.AIError as exc:
+        raise _ai_failure(exc) from exc
+
+
+class PlanSubtaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    estimated_days: float | None = Field(default=None, ge=0, le=3650)
+
+
+class PlanTaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=5000)
+    node_type: str = Field(default="task", min_length=1, max_length=80)
+    priority: int = Field(default=3, ge=1, le=5)
+    estimated_days: float | None = Field(default=None, ge=0, le=3650)
+    due_date: str | None = Field(default=None, max_length=10)
+    subtasks: list[PlanSubtaskIn] = Field(default_factory=list, max_length=10)
+
+
+class PlanPhaseIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=5000)
+    start_date: str | None = Field(default=None, max_length=10)
+    due_date: str | None = Field(default=None, max_length=10)
+    depends_on_previous: bool = False
+    tasks: list[PlanTaskIn] = Field(default_factory=list, max_length=20)
+
+
+class PlanProjectIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=5000)
+    start_date: str | None = Field(default=None, max_length=10)
+    due_date: str | None = Field(default=None, max_length=10)
+
+
+class PlanApplyPayload(BaseModel):
+    parent_id: str | None = Field(default=None, max_length=200)
+    project: PlanProjectIn | None = None
+    phases: list[PlanPhaseIn] = Field(min_length=1, max_length=12)
+    source: Literal["ai", "manual"] = "ai"
+
+
+def _checked_dates(start: str | None, due: str | None) -> tuple[str | None, str | None]:
+    try:
+        start = _validate_iso_date(start) if start else None
+        due = _validate_iso_date(due) if due else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if start and due and start > due:
+        start = None  # keep the deadline, drop the inconsistent start
+    return start, due
+
+
+@app.post("/api/plans/apply", status_code=201)
+def apply_plan(payload: PlanApplyPayload) -> dict[str, Any]:
+    """Create a reviewed plan (optionally with a new project root) in one transaction."""
+    if (payload.parent_id is None) == (payload.project is None):
+        raise HTTPException(status_code=422, detail="Give either parent_id or project, not both")
+    total = sum(1 + len(phase.tasks) + sum(len(task.subtasks) for task in phase.tasks) for phase in payload.phases)
+    if total > 400:
+        raise HTTPException(status_code=422, detail="A plan can create at most 400 blocks at once")
+    now = utc_now()
+    created: list[str] = []
+    phase_ids: list[str] = []
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        def insert(title: str, parent_id: str | None, node_type: str, *, description: str = "",
+                   priority: int = 3, start_date: str | None = None, due_date: str | None = None,
+                   estimated_days: float | None = None) -> str:
+            node_id = str(uuid.uuid4())
+            position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id IS ?", (parent_id,)
+            ).fetchone()[0]
+            metadata: dict[str, Any] = {"source": payload.source}
+            if estimated_days is not None:
+                metadata["estimated_days"] = estimated_days
+            start_date, due_date = _checked_dates(start_date, due_date)
+            connection.execute(
+                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
+                (
+                    node_id, title.strip(), description, node_type, parent_id, position, "not_started",
+                    None, priority, start_date, due_date, "[]", "", "[]", encode(metadata), None, None, now, now,
+                ),
+            )
+            record_event(
+                connection, node_id, title.strip(), "node.created",
+                to_value={"title": title.strip(), "parent_id": parent_id, "node_type": node_type},
+                note="ai plan" if payload.source == "ai" else "plan",
+            )
+            created.append(node_id)
+            return node_id
+
+        if payload.project is not None:
+            project = payload.project
+            root_id = insert(project.title, None, "project", description=project.description,
+                             start_date=project.start_date, due_date=project.due_date)
+        else:
+            get_node(connection, payload.parent_id)
+            root_id = payload.parent_id
+        previous_phase: str | None = None
+        previous_title = ""
+        for phase in payload.phases:
+            phase_id = insert(phase.title, root_id, "milestone", description=phase.description,
+                              priority=4, start_date=phase.start_date, due_date=phase.due_date)
+            phase_ids.append(phase_id)
+            if phase.depends_on_previous and previous_phase:
+                connection.execute(
+                    "INSERT INTO dependencies (source_id,target_id,kind,created_at) VALUES (?,?,?,?)",
+                    (phase_id, previous_phase, "depends_on", now),
+                )
+                record_event(connection, phase_id, phase.title.strip(), "dependency.added",
+                             to_value={"target_id": previous_phase, "target_title": previous_title,
+                                       "kind": "depends_on"}, note="ai plan")
+            previous_phase, previous_title = phase_id, phase.title.strip()
+            for task in phase.tasks:
+                task_id = insert(task.title, phase_id, task.node_type.strip().lower() or "task",
+                                 description=task.description, priority=task.priority,
+                                 due_date=task.due_date, estimated_days=task.estimated_days)
+                for subtask in task.subtasks:
+                    insert(subtask.title, task_id, "task", estimated_days=subtask.estimated_days)
+    return {
+        "root_id": root_id,
+        "project_id": root_id if payload.project is not None else None,
+        "phase_ids": phase_ids,
+        "created": created,
+        "count": len(created),
+    }
 
 
 class BulkChild(BaseModel):

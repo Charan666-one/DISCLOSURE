@@ -10,6 +10,8 @@ const PROJECT_PREFERENCE_KEY = "disclosure-project";
 const AGGREGATION_PREFERENCE_KEY = "disclosure-aggregation";
 const FOCUS_COLLAPSED_KEY = "disclosure-focus-collapsed";
 const INSIGHTS_COLLAPSED_KEY = "disclosure-insights-collapsed";
+const VIEW_KEY = "disclosure-view";
+const OPEN_STATUSES = new Set(["not_started", "in_progress", "blocked", "paused"]);
 const SUGGEST_DEBOUNCE_MS = 350;
 const RISK_LABELS = {
   on_track: "On track",
@@ -67,6 +69,10 @@ const state = {
   insights: null,
   ai: { enabled: false, reason: "Checking AI availability…" },
   breakdown: null,
+  plan: null,
+  view: localStorage.getItem(VIEW_KEY) === "checklist" ? "checklist" : "map",
+  checklistFilter: "all",
+  checklistSelected: new Set(),
 };
 const $ = (selector) => document.querySelector(selector);
 const svg = $("#project-map");
@@ -476,7 +482,8 @@ function renderMapNode(node) {
     <rect class="branch-accent" width="5" height="${NODE_HEIGHT}" rx="2"></rect>
     <text class="map-node-kind" x="18" y="23">${escapeHtml(isRoot ? "PROJECT ROOT" : node.node_type.toUpperCase())}</text>
     <text class="map-node-title" x="18" y="49">${title}</text>
-    <text class="map-node-status status-${node.status}" x="18" y="88">${escapeHtml(statusText.toUpperCase())}</text>
+    ${!isRoot ? `<g class="map-action map-check${node.status === "completed" ? " done" : ""}" data-action="complete" data-node-id="${node.id}" tabindex="0" role="button" aria-pressed="${node.status === "completed"}" aria-label="${node.status === "completed" ? "Reopen" : "Mark complete"} ${escapeHtml(node.title)}"><circle cx="26" cy="84" r="9"></circle><text x="26" y="88">✓</text></g>` : ""}
+    <text class="map-node-status status-${node.status}" x="${isRoot ? 18 : 42}" y="88">${escapeHtml(statusText.toUpperCase())}</text>
     <text class="map-progress-value" x="${NODE_WIDTH - 17}" y="88" text-anchor="end">${Math.round(progress)}%</text>
     ${dueText ? `<text class="map-node-due${overdue ? " due-overdue" : ""}" x="18" y="108">${escapeHtml(dueText)}</text>` : ""}
     <rect class="map-progress-track" x="18" y="121" width="${NODE_WIDTH - 36}" height="5" rx="3"></rect>
@@ -541,7 +548,8 @@ function render() {
   renderOverview();
   renderFocus();
   renderInsights();
-  renderMap();
+  if (state.view === "checklist") renderChecklist();
+  else renderMap();
   $("#center-selected").disabled = !state.selectedId;
   const aggregationButton = $("#aggregation-toggle");
   aggregationButton.innerHTML = `${state.aggregation === "equal" ? "Equal weight" : "Priority weighted"} <span>⌄</span>`;
@@ -612,6 +620,8 @@ function selectNode(id, { immediate = false } = {}) {
   $("#center-selected").disabled = false;
   world.querySelectorAll(".map-node.selected").forEach((node) => node.classList.remove("selected"));
   world.querySelector(`.map-node[data-node-id="${CSS.escape(id)}"]`)?.classList.add("selected");
+  for (const row of document.querySelectorAll("#checklist .check-row.current")) row.classList.remove("current");
+  document.querySelector(`#checklist .check-row[data-node-id="${CSS.escape(id)}"]`)?.classList.add("current");
   // Debounce detail loading so rapid keyboard navigation stays smooth.
   clearTimeout(detailsTimer);
   if (immediate) showDetails(id);
@@ -696,8 +706,8 @@ async function showDetails(id) {
         ? '<button id="quick-complete" class="button button-quiet" title="Reopen (C)">↺ Reopen</button>'
         : '<button id="quick-complete" class="button button-complete" title="Mark complete (C)">✓ Mark complete</button>'}${node.status !== "in_progress" && node.status !== "completed" ? '<button id="quick-start" class="button button-quiet">▶ Start</button>' : ""}<button id="ai-breakdown" class="button button-ai" type="button">✦ Break down</button></div>
       ${node.notes ? `<div class="detail-notes"><span class="detail-field-label">NOTES</span><p>${escapeHtml(node.notes)}</p></div>` : ""}
-      <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><progress class="detail-progress-bar" value="${Math.round(node.progress)}" max="100" aria-label="Node progress"></progress><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
-      <div class="detail-grid"><div><div class="detail-field-label">STATUS</div><select id="status-select" class="detail-status-select">${Object.entries(statusNames).map(([value, name]) => `<option value="${value}" ${node.status === value ? "selected" : ""}>${name}</option>`).join("")}</select></div><div><div class="detail-field-label">START</div><div class="detail-field-value">${node.start_date ? escapeHtml(node.start_date) : "Not set"}</div></div><div><div class="detail-field-label">DEADLINE</div><div class="detail-field-value">${node.due_date ? escapeHtml(node.due_date) : "Not set"}</div></div><div><div class="detail-field-label">TAGS</div><div class="tag-list">${node.tags.length ? node.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="detail-field-value">None</span>'}</div></div></div>
+      <div class="detail-progress"><div class="detail-progress-top"><span>Progress</span><span>${Math.round(node.progress)}%</span></div><progress class="detail-progress-bar" value="${Math.round(node.progress)}" max="100" aria-label="Node progress"></progress><label class="progress-edit"><input id="progress-slider" type="range" min="0" max="100" step="1" value="${node.progress_override ?? node.progress}" aria-label="Set manual progress"><span id="progress-value">${node.progress_override === null ? "Auto from children" : `${Math.round(node.progress_override)}% manual`}</span></label><div class="progress-chips" role="group" aria-label="Set progress">${[0, 25, 50, 75, 100].map((value) => `<button type="button" class="progress-chip" data-progress="${value}" aria-pressed="${node.progress_override !== null && Math.round(node.progress_override) === value}">${value}%</button>`).join("")}</div><button class="small-action" id="clear-progress" ${node.progress_override === null ? "disabled" : ""}>Use child progress</button></div>
+      <div class="detail-field-label">STATUS</div><div class="status-pills" role="group" aria-label="Status">${Object.entries(statusNames).map(([value, name]) => `<button type="button" class="status-choice pill-${value}" data-status="${value}" aria-pressed="${node.status === value}">${name}</button>`).join("")}</div><div class="detail-grid"><div><div class="detail-field-label">START</div><div class="detail-field-value">${node.start_date ? escapeHtml(node.start_date) : "Not set"}</div></div><div><div class="detail-field-label">DEADLINE</div><div class="detail-field-value">${node.due_date ? escapeHtml(node.due_date) : "Not set"}</div></div><div><div class="detail-field-label">TAGS</div><div class="tag-list">${node.tags.length ? node.tags.map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("") : '<span class="detail-field-value">None</span>'}</div></div></div>
       ${insightsSection(insights)}
       <section class="detail-section"><div class="detail-section-heading"><h4>PROGRESS BLOCKS · ${children.length}</h4><button id="detail-add-child" class="small-action">＋ Child</button></div>${children.length ? children.map((child) => `<button class="child-link" data-child-id="${child.id}"><span class="child-link-title">${escapeHtml(child.title)}</span><span class="child-link-meta">${Math.round(child.progress)}% · ${statusNames[child.status]}</span></button>`).join("") : '<div class="detail-field-value">No child blocks yet</div>'}</section>
       <section class="detail-section"><div class="detail-section-heading"><h4>SEPARATE DEPENDENCIES</h4><button id="add-dependency" class="small-action">＋ Link</button></div>${dependencies.length ? dependencies.map((dependency) => {const other = findNode(dependency.source_id === id ? dependency.target_id : dependency.source_id);const relation = dependency.kind === "related" ? "Related to" : dependency.kind === "depends_on" ? (dependency.source_id === id ? "Depends on" : "Required by") : (dependency.source_id === id ? "Blocks" : "Blocked by");return `<div class="dependency-item"><span>${relation} · ${escapeHtml(other?.title || "Other block")}</span><button class="danger-button unlink-dependency" data-source="${dependency.source_id}" data-target="${dependency.target_id}" data-kind="${dependency.kind}" aria-label="Remove dependency">×</button></div>`}).join("") : '<div class="detail-field-value">None. Map lines are containment only.</div>'}</section>
@@ -714,7 +724,15 @@ async function showDetails(id) {
       if (!root) openNodeDialog({ mode: "block", anchorId: id, placement: "sibling" });
     });
     $("#add-branch").addEventListener("click", () => openNodeDialog({ mode: "block", anchorId: id, placement: "branch" }));
-    $("#status-select").addEventListener("change", (event) => updateNode({ status: event.target.value }));
+    panel.querySelectorAll(".status-choice").forEach((button) => button.addEventListener("click", () => {
+      const status = button.dataset.status;
+      if (status === node.status) return;
+      if (status === "completed") markStatus([id], "completed");
+      else setStatuses([{ id, status }], { message: `"${node.title}" → ${statusNames[status]}` });
+    }));
+    panel.querySelectorAll(".progress-chip").forEach((button) => button.addEventListener("click", () => {
+      updateNode({ progress_override: Number(button.dataset.progress) }, id);
+    }));
     $("#progress-slider").addEventListener("input", (event) => {
       $("#progress-value").textContent = `${event.target.value}% manual`;
     });
@@ -905,6 +923,11 @@ async function undoLatest() {
       } else {
         state.selectedId = state.projectId;
       }
+    } else if (action.kind === "bulk-status") {
+      const changes = action.changes.filter((item) => findNode(item.id));
+      if (changes.length) {
+        await request("/bulk/status", { method: "POST", body: JSON.stringify({ changes }) });
+      }
     } else if (action.kind === "delete-many") {
       const existing = action.ids.filter((id) => findNode(id));
       const withChildren = existing.filter((id) => findNode(id).children?.length);
@@ -972,6 +995,8 @@ function handleMapClick(event) {
       renderMap();
     } else if (action.dataset.action === "add-child") {
       openNodeDialog({ mode: "block", anchorId: id, placement: "child" });
+    } else if (action.dataset.action === "complete") {
+      toggleComplete(id);
     }
     return;
   }
@@ -1135,12 +1160,60 @@ function selectProject(id, selectedId = null) {
   else renderPlaceholder("Create a project to begin.");
 }
 
+function openDescendants(nodes) {
+  const ids = new Set();
+  for (const node of nodes) {
+    for (const child of flatten(node.children || [])) {
+      if (OPEN_STATUSES.has(child.status)) ids.add(child.id);
+    }
+  }
+  return ids;
+}
+
+function askCascade(nodes) {
+  const open = openDescendants(nodes);
+  if (!open.size) return false;
+  const what = nodes.length === 1 ? `"${nodes[0].title}" has` : "The selected blocks have";
+  return confirm(`${what} ${open.size} open sub-block${open.size === 1 ? "" : "s"}.\n\nOK: complete ${open.size === 1 ? "it" : "them"} too\nCancel: complete only what you marked`);
+}
+
+async function setStatuses(changes, { cascade = false, message = null } = {}) {
+  try {
+    const result = await request("/bulk/status", {
+      method: "POST",
+      body: JSON.stringify({ changes, cascade }),
+    });
+    if (result.changed.length) {
+      recordUndo({ kind: "bulk-status", changes: result.changed.map((item) => ({ id: item.id, status: item.previous_status })) });
+    }
+    await refresh();
+    toast(message || `Updated ${result.changed.length} ${result.changed.length === 1 ? "block" : "blocks"}`);
+    return result.changed;
+  } catch (error) {
+    toast(error.message);
+    return [];
+  }
+}
+
+async function markStatus(ids, status) {
+  const nodes = ids.map(findNode).filter(Boolean);
+  if (!nodes.length) return;
+  const cascade = status === "completed" && askCascade(nodes);
+  const single = nodes.length === 1 ? nodes[0] : null;
+  const message = single
+    ? status === "completed" ? `✓ "${single.title}" completed` : `"${single.title}" → ${statusNames[status]}`
+    : null;
+  await setStatuses(nodes.map((node) => ({ id: node.id, status })), { cascade, message });
+}
+
 async function toggleComplete(id = state.selectedId) {
   const node = findNode(id);
   if (!node) return;
-  const status = node.status === "completed" ? "in_progress" : "completed";
-  await updateNode({ status }, id);
-  toast(status === "completed" ? `✓ "${node.title}" completed` : `"${node.title}" reopened`);
+  if (node.status === "completed") {
+    await setStatuses([{ id, status: "in_progress" }], { message: `"${node.title}" reopened` });
+  } else {
+    await markStatus([id], "completed");
+  }
 }
 
 $("#top-new-project").addEventListener("click", () => openNodeDialog({ mode: "project" }));
@@ -1299,6 +1372,7 @@ document.addEventListener("keydown", (event) => {
     ".": () => centerSelectedNode(),
     q: () => { $("#quick-add-input").focus(); },
     b: () => hasSelection && openBreakdown(),
+    l: () => setView(state.view === "checklist" ? "map" : "checklist"),
     "[": () => switchProject(-1),
     "]": () => switchProject(1),
     Delete: () => hasSelection && $("#delete-node")?.click(),
@@ -1458,6 +1532,12 @@ function applyAiStatus() {
   if (breakdown) {
     breakdown.disabled = !enabled;
     breakdown.title = `${name} proposes sub-blocks (B)${tip}`;
+  }
+  for (const id of ["plan-project", "empty-plan-project"]) {
+    const button = $(`#${id}`);
+    if (!button) continue;
+    button.disabled = !enabled;
+    button.title = `Describe a goal and let ${name} build the whole plan${tip}`;
   }
   $("#quick-add-input").title = enabled
     ? `Type a block in plain language and press Enter. ${name} fills in the details; you review before saving.`
@@ -1784,6 +1864,397 @@ $("#ai-settings-dialog").addEventListener("close", () => {
   for (const field of Object.values(KEY_FIELDS)) aiSettingsForm.elements[field].value = "";
 });
 
+// ------------------------------------------------------------ checklist view
+const checklist = $("#checklist");
+
+function setView(view) {
+  state.view = view === "checklist" ? "checklist" : "map";
+  localStorage.setItem(VIEW_KEY, state.view);
+  const isChecklist = state.view === "checklist";
+  $("#view-map").setAttribute("aria-pressed", String(!isChecklist));
+  $("#view-checklist").setAttribute("aria-pressed", String(isChecklist));
+  $("#project-map-container").classList.toggle("hidden", isChecklist);
+  $(".canvas-legend")?.classList.toggle("hidden", isChecklist);
+  $(".tree-hint")?.classList.toggle("hidden", isChecklist);
+  for (const id of ["expand-all", "collapse-all", "center-selected", "auto-layout"]) $(`#${id}`)?.classList.toggle("hidden", isChecklist);
+  $("#checklist-view").classList.toggle("hidden", !isChecklist);
+  if (isChecklist) renderChecklist();
+  else if (currentProject()) {
+    state.fitPending = true;
+    renderMap();
+  }
+}
+
+function checklistMatches(node) {
+  if (state.query && !nodeMatches(node)) return false;
+  const done = node.status === "completed" || node.status === "cancelled";
+  if (state.checklistFilter === "open") return !done;
+  if (state.checklistFilter === "done") return done;
+  return true;
+}
+
+function checklistRows() {
+  const root = currentProject();
+  if (!root) return [];
+  const rows = [];
+  const pending = (root.children || []).map((child) => [child, 0]).reverse();
+  while (pending.length) {
+    const [node, depth] = pending.pop();
+    rows.push({ node, depth });
+    const children = node.children || [];
+    for (let index = children.length - 1; index >= 0; index -= 1) pending.push([children[index], depth + 1]);
+  }
+  return rows;
+}
+
+function renderChecklist() {
+  if (state.view !== "checklist") return;
+  const all = checklistRows();
+  const known = new Set(all.map((row) => row.node.id));
+  for (const id of [...state.checklistSelected]) if (!known.has(id)) state.checklistSelected.delete(id);
+  const rows = all.filter((row) => checklistMatches(row.node));
+  const doneCount = all.filter((row) => row.node.status === "completed").length;
+  const counted = all.filter((row) => row.node.status !== "cancelled").length;
+  $("#checklist-count").textContent = counted
+    ? `${doneCount} of ${counted} done · ${Math.round(currentProject()?.progress || 0)}% complete`
+    : "No blocks yet";
+  const today = localToday();
+  checklist.innerHTML = rows.length
+    ? rows.map(({ node, depth }) => {
+      const done = node.status === "completed";
+      const children = node.children || [];
+      const childDone = children.filter((child) => child.status === "completed").length;
+      const overdue = node.due_date && node.due_date < today && OPEN_STATUSES.has(node.status);
+      const selected = state.checklistSelected.has(node.id);
+      const title = escapeHtml(node.title);
+      return `<li class="check-row depth-${Math.min(depth, 8)} st-${node.status}${node.id === state.selectedId ? " current" : ""}${selected ? " picked" : ""}" data-node-id="${escapeHtml(node.id)}">
+        <input type="checkbox" class="row-select" ${selected ? "checked" : ""} aria-label="Select ${title}">
+        <button type="button" class="row-done${done ? " done" : ""}" aria-pressed="${done}" aria-label="${done ? "Reopen" : "Mark complete"}: ${title}" title="${done ? "Reopen" : "Mark complete"} (X)">✓</button>
+        <button type="button" class="row-title" title="Open details">${title}${children.length ? `<span class="row-children">${childDone}/${children.length}</span>` : ""}</button>
+        <select class="row-status" aria-label="Status of ${title}">${Object.entries(statusNames).map(([value, name]) => `<option value="${value}" ${node.status === value ? "selected" : ""}>${name}</option>`).join("")}</select>
+        <span class="row-progress"><progress value="${Math.round(node.progress)}" max="100" aria-hidden="true"></progress>${Math.round(node.progress)}%</span>
+        <span class="row-due${overdue ? " overdue" : ""}">${node.due_date ? escapeHtml(relativeDue(node.due_date)) : ""}</span>
+      </li>`;
+    }).join("")
+    : `<li class="checklist-empty">${all.length ? "Nothing matches this filter." : "This project has no blocks yet. Add one, or use ✦ Plan with AI."}</li>`;
+  renderChecklistBulk(rows);
+}
+
+function renderChecklistBulk(rows = checklistRows().filter((row) => checklistMatches(row.node))) {
+  const count = state.checklistSelected.size;
+  $("#checklist-bulk").classList.toggle("hidden", count === 0);
+  $("#checklist-selected-count").textContent = `${count} selected`;
+  const visible = rows.map((row) => row.node.id);
+  const selectAll = $("#checklist-select-all");
+  selectAll.checked = visible.length > 0 && visible.every((id) => state.checklistSelected.has(id));
+  selectAll.indeterminate = !selectAll.checked && visible.some((id) => state.checklistSelected.has(id));
+}
+
+function focusChecklistRow(row) {
+  if (!row?.dataset.nodeId) return;
+  row.querySelector(".row-title").focus();
+  selectNode(row.dataset.nodeId);
+}
+
+checklist.addEventListener("click", (event) => {
+  const row = event.target.closest(".check-row");
+  if (!row) return;
+  const id = row.dataset.nodeId;
+  if (event.target.closest(".row-done")) toggleComplete(id);
+  else if (event.target.closest(".row-title")) selectNode(id, { immediate: true });
+});
+checklist.addEventListener("change", (event) => {
+  const row = event.target.closest(".check-row");
+  if (!row) return;
+  const id = row.dataset.nodeId;
+  if (event.target.matches(".row-select")) {
+    if (event.target.checked) state.checklistSelected.add(id);
+    else state.checklistSelected.delete(id);
+    row.classList.toggle("picked", event.target.checked);
+    renderChecklistBulk();
+  } else if (event.target.matches(".row-status")) {
+    markStatus([id], event.target.value);
+  }
+});
+checklist.addEventListener("keydown", (event) => {
+  const row = event.target.closest(".check-row");
+  if (!row || !event.target.matches(".row-title")) return;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    event.stopPropagation();
+    focusChecklistRow(event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling);
+  } else if (event.key === " " || event.key.toLowerCase() === "x") {
+    event.preventDefault();
+    event.stopPropagation();
+    const id = row.dataset.nodeId;
+    Promise.resolve(toggleComplete(id)).then(() => {
+      checklist.querySelector(`.check-row[data-node-id="${CSS.escape(id)}"] .row-title`)?.focus();
+    });
+  }
+});
+$("#checklist-select-all").addEventListener("change", (event) => {
+  const visible = checklistRows().filter((row) => checklistMatches(row.node)).map((row) => row.node.id);
+  for (const id of visible) {
+    if (event.target.checked) state.checklistSelected.add(id);
+    else state.checklistSelected.delete(id);
+  }
+  renderChecklist();
+});
+document.querySelectorAll(".checklist-filter button").forEach((button) => button.addEventListener("click", () => {
+  state.checklistFilter = button.dataset.filter;
+  document.querySelectorAll(".checklist-filter button").forEach((item) => item.setAttribute("aria-pressed", String(item === button)));
+  renderChecklist();
+}));
+document.querySelectorAll(".bulk-action").forEach((button) => button.addEventListener("click", async () => {
+  const ids = [...state.checklistSelected];
+  if (!ids.length) return;
+  const changed = await markStatus(ids, button.dataset.status);
+  if (changed !== false) state.checklistSelected.clear();
+  renderChecklist();
+}));
+$("#checklist-clear").addEventListener("click", () => {
+  state.checklistSelected.clear();
+  renderChecklist();
+});
+$("#view-map").addEventListener("click", () => setView("map"));
+$("#view-checklist").addEventListener("click", () => setView("checklist"));
+
+// ------------------------------------------------------------ AI project planner
+const planForm = $("#plan-form");
+
+function openPlanDialog({ nodeId = null } = {}) {
+  if (!state.ai.enabled) {
+    toast(`AI planning is unavailable: ${state.ai.reason || "AI is off"}`);
+    return;
+  }
+  const node = nodeId ? findNode(nodeId) : null;
+  state.plan = { nodeId: node?.id || null, result: null, request: null };
+  planForm.reset();
+  $("#plan-goal-field").classList.toggle("hidden", Boolean(node));
+  $("#plan-title").textContent = node ? `Plan “${node.title}” in full` : "Plan a new project";
+  $("#plan-eyebrow").textContent = `✦ AI PROJECT PLANNER · ${(state.ai.label || "AI").toUpperCase()}`;
+  planForm.elements.start_date.value = node?.start_date || localToday();
+  planForm.elements.due_date.value = node?.due_date || "";
+  planForm.elements.description.placeholder = node
+    ? "Anything the plan should know beyond the block's own description"
+    : "Where you are now and what done looks like, e.g. I can run 5 km now and want to finish a half marathon.";
+  $("#plan-preview").innerHTML = "";
+  showPlanStep("setup");
+  const status = $("#plan-status");
+  status.textContent = node
+    ? "The plan is added under this block. Existing sub-blocks are taken into account."
+    : "The more you describe, the better the plan. You review everything before it's saved.";
+  status.className = "ai-status";
+  $("#plan-dialog").showModal();
+  (node ? planForm.elements.description : planForm.elements.title).focus();
+}
+
+function showPlanStep(step) {
+  const preview = step === "preview";
+  $("#plan-setup").classList.toggle("hidden", preview);
+  $("#plan-preview").classList.toggle("hidden", !preview);
+  $("#plan-back").classList.toggle("hidden", !preview);
+  $("#plan-apply").classList.toggle("hidden", !preview);
+  $("#plan-generate").textContent = preview ? "↻ Regenerate" : "✦ Generate plan";
+}
+
+async function generatePlan() {
+  const plan = state.plan;
+  if (!plan) return;
+  const values = new FormData(planForm);
+  const title = String(values.get("title") || "").trim();
+  if (!plan.nodeId && !title) {
+    showPlanStep("setup");
+    toast("Describe the goal first");
+    planForm.elements.title.focus();
+    return;
+  }
+  const start = values.get("start_date") || null;
+  const due = values.get("due_date") || null;
+  if (start && due && start > due) {
+    showPlanStep("setup");
+    toast("The start date must be on or before the deadline");
+    return;
+  }
+  const hours = Number(values.get("hours_per_week"));
+  const body = {
+    node_id: plan.nodeId,
+    title,
+    description: String(values.get("description") || ""),
+    start_date: start,
+    due_date: due,
+    hours_per_week: hours > 0 ? hours : null,
+    guidance: String(values.get("guidance") || ""),
+    today: localToday(),
+  };
+  const status = $("#plan-status");
+  status.className = "ai-status";
+  status.textContent = `✦ ${state.ai.label || "AI"} is planning every phase, task and step… this usually takes 10–60 seconds.`;
+  for (const id of ["plan-generate", "plan-apply", "plan-back"]) $(`#${id}`).disabled = true;
+  try {
+    const result = await request("/ai/plan", { method: "POST", body: JSON.stringify(body) });
+    if (state.plan !== plan) return;
+    plan.result = result;
+    plan.request = body;
+    renderPlanPreview();
+    showPlanStep("preview");
+    status.textContent = "Review the plan: untick anything you don't want and edit any title. Nothing is saved until you create it.";
+  } catch (error) {
+    status.className = "ai-status error";
+    status.textContent = error.message;
+  } finally {
+    for (const id of ["plan-generate", "plan-back"]) $(`#${id}`).disabled = false;
+    if (state.plan === plan && plan.result) updatePlanCount();
+  }
+}
+
+function planDates(start, due) {
+  if (start && due) return `${shortDate(start)} → ${shortDate(due)}`;
+  return due ? `due ${shortDate(due)}` : "";
+}
+
+function renderPlanPreview() {
+  const result = state.plan.result;
+  const tasks = result.phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
+  const steps = result.phases.reduce((sum, phase) => sum + phase.tasks.reduce((inner, task) => inner + task.subtasks.length, 0), 0);
+  const meta = [
+    `${result.phases.length} phases`, `${tasks} tasks`, steps ? `${steps} steps` : "",
+    result.weekly_hours_assumed ? `~${result.weekly_hours_assumed} h/week` : "",
+    planDates(result.start_date, result.due_date),
+  ].filter(Boolean).join(" · ");
+  $("#plan-preview").classList.remove("no-steps");
+  $("#plan-preview").innerHTML = `
+    ${result.summary ? `<p class="breakdown-summary">${escapeHtml(result.summary)}</p>` : ""}
+    <p class="plan-meta-line">${escapeHtml(meta)}</p>
+    ${result.risks.length ? `<details class="plan-risks"><summary>Risks to watch (${result.risks.length})</summary><ul>${result.risks.map((risk) => `<li>${escapeHtml(risk)}</li>`).join("")}</ul></details>` : ""}
+    ${steps ? '<label class="plan-option"><input type="checkbox" id="plan-include-steps" checked> Include sub-steps under tasks</label>' : ""}
+    <ol class="plan-tree">${result.phases.map((phase, p) => `
+      <li class="plan-phase" data-path="${p}">
+        <div class="plan-row"><input type="checkbox" checked data-path="${p}" aria-label="Include phase ${p + 1}"><input type="text" class="plan-title" data-path="${p}" value="${escapeHtml(phase.title)}" maxlength="300" aria-label="Phase ${p + 1} title"><span class="plan-meta">${escapeHtml([planDates(phase.start_date, phase.due_date), phase.depends_on_previous && p > 0 ? "after previous" : ""].filter(Boolean).join(" · "))}</span></div>
+        ${phase.description ? `<p class="plan-description">${escapeHtml(phase.description)}</p>` : ""}
+        <ol class="plan-tasks">${phase.tasks.map((task, t) => `
+          <li class="plan-task" data-path="${p}.${t}">
+            <div class="plan-row"><input type="checkbox" checked data-path="${p}.${t}" aria-label="Include task"><input type="text" class="plan-title" data-path="${p}.${t}" value="${escapeHtml(task.title)}" maxlength="300" aria-label="Task title"><span class="plan-meta">${escapeHtml([`P${task.priority}`, task.estimated_days ? `~${formatDays(task.estimated_days)}` : "", task.due_date ? `due ${shortDate(task.due_date)}` : ""].filter(Boolean).join(" · "))}</span></div>
+            ${task.subtasks.length ? `<ul class="plan-steps">${task.subtasks.map((sub, k) => `<li><label><input type="checkbox" checked data-path="${p}.${t}.${k}"> ${escapeHtml(sub.title)}</label></li>`).join("")}</ul>` : ""}
+          </li>`).join("")}
+        </ol>
+      </li>`).join("")}
+    </ol>`;
+  updatePlanCount();
+}
+
+function planPicked(path) {
+  const box = $("#plan-preview").querySelector(`input[type="checkbox"][data-path="${path}"]`);
+  return Boolean(box?.checked && !box.disabled);
+}
+
+function planTitle(path, fallback) {
+  return $("#plan-preview").querySelector(`input.plan-title[data-path="${path}"]`)?.value.trim() || fallback;
+}
+
+function collectPlan() {
+  const includeSteps = $("#plan-include-steps")?.checked ?? false;
+  const phases = [];
+  state.plan.result.phases.forEach((phase, p) => {
+    if (!planPicked(p)) return;
+    const tasks = [];
+    phase.tasks.forEach((task, t) => {
+      if (!planPicked(`${p}.${t}`)) return;
+      const subtasks = includeSteps ? task.subtasks.filter((_, k) => planPicked(`${p}.${t}.${k}`)) : [];
+      tasks.push({ ...task, title: planTitle(`${p}.${t}`, task.title), subtasks });
+    });
+    phases.push({ ...phase, title: planTitle(p, phase.title), tasks });
+  });
+  return phases;
+}
+
+function updatePlanCount() {
+  const phases = collectPlan();
+  const blocks = phases.reduce((sum, phase) => sum + 1 + phase.tasks.length
+    + phase.tasks.reduce((inner, task) => inner + task.subtasks.length, 0), 0);
+  const button = $("#plan-apply");
+  button.textContent = state.plan.nodeId ? `Add ${blocks} blocks` : `Create project · ${blocks + 1} blocks`;
+  button.disabled = phases.length === 0;
+}
+
+$("#plan-preview").addEventListener("change", (event) => {
+  const box = event.target;
+  if (box.id === "plan-include-steps") {
+    $("#plan-preview").classList.toggle("no-steps", !box.checked);
+  } else if (box.matches('input[type="checkbox"][data-path]')) {
+    const item = box.closest(".plan-phase, .plan-task");
+    if (item && item.dataset.path === box.dataset.path) {
+      item.classList.toggle("excluded", !box.checked);
+      item.querySelectorAll("input").forEach((input) => {
+        if (input === box) return;
+        if (!box.checked) {
+          input.disabled = true;
+          return;
+        }
+        const task = input.closest(".plan-task");
+        const insideExcludedTask = task && task !== item && task.classList.contains("excluded");
+        input.disabled = insideExcludedTask && !(input.type === "checkbox" && input.dataset.path === task.dataset.path);
+      });
+    }
+  }
+  updatePlanCount();
+});
+
+async function applyPlan(event) {
+  event.preventDefault();
+  const plan = state.plan;
+  if (!plan?.result) return;
+  const phases = collectPlan();
+  if (!phases.length) return;
+  const body = { phases, source: "ai" };
+  if (plan.nodeId) {
+    body.parent_id = plan.nodeId;
+  } else {
+    body.project = {
+      title: plan.request.title,
+      description: plan.request.description,
+      start_date: plan.result.start_date,
+      due_date: plan.result.due_date,
+    };
+  }
+  const button = $("#plan-apply");
+  button.disabled = true;
+  try {
+    const created = await request("/plans/apply", { method: "POST", body: JSON.stringify(body) });
+    if (created.project_id) {
+      recordUndo({ kind: "delete", id: created.project_id });
+      state.projectId = created.project_id;
+      localStorage.setItem(PROJECT_PREFERENCE_KEY, created.project_id);
+    } else {
+      recordUndo({ kind: "delete-many", ids: created.phase_ids });
+      state.collapsed.delete(plan.nodeId);
+    }
+    state.selectedId = created.root_id;
+    state.fitPending = true;
+    state.plan = null;
+    $("#plan-dialog").close();
+    await refresh();
+    toast(`✦ Created ${created.count} blocks. Ctrl+Z to undo`);
+  } catch (error) {
+    button.disabled = false;
+    $("#plan-status").className = "ai-status error";
+    $("#plan-status").textContent = error.message;
+  }
+}
+
+$("#plan-project").addEventListener("click", () => openPlanDialog());
+$("#empty-plan-project").addEventListener("click", () => openPlanDialog());
+$("#plan-generate").addEventListener("click", generatePlan);
+$("#plan-back").addEventListener("click", () => showPlanStep("setup"));
+planForm.addEventListener("submit", applyPlan);
+$("#close-plan").addEventListener("click", () => $("#plan-dialog").close());
+$("#plan-dialog").addEventListener("close", () => { state.plan = null; });
+$("#breakdown-to-plan").addEventListener("click", () => {
+  const nodeId = state.breakdown?.nodeId;
+  $("#breakdown-dialog").close();
+  openPlanDialog({ nodeId });
+});
+
 // ------------------------------------------------------------ trash dialog
 async function openTrash() {
   closeMenu();
@@ -1928,5 +2399,6 @@ $("#breakdown-form").elements.guidance.addEventListener("keydown", (event) => {
   }
 });
 applyAiStatus();
+setView(state.view);
 
 bootstrapAuthentication();

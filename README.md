@@ -1,6 +1,6 @@
 # DISCLOSURE — Personal Goal Tracker
 
-A private, local-first goal and progress tracker. The tracker is the source of truth; AI/ML and predictive features are intentionally out of scope until the deterministic core is established. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
+A private, local-first goal and progress tracker. The tracker is the source of truth: built-in machine learning and optional Claude AI assistance only *propose* things, and nothing is saved until you accept it. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
 
 **Live deployment:** https://disclosure-production-43e97c22.up.railway.app
 
@@ -12,6 +12,35 @@ A private, local-first goal and progress tracker. The tracker is the source of t
 - **Own your data:** **More → Export data** downloads a JSON file of all projects, dependencies and history. **More → Import data** loads an export as new project copies, which is useful for moving between your local and hosted instances or for templates.
 - **Automatic backups:** a verified SQLite backup is taken at startup and every 24 hours, keeping the newest 14 (both configurable).
 - **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30 days) and each device keeps its own session, so signing in on your phone does not sign out your laptop.
+
+## AI and machine learning
+
+Two layers, both designed around one rule: **suggestions never change your data on their own.**
+
+**1. Local ML: always on, private, free.** Runs inside the app on your own history (`backend/insights.py`, pure Python, no external calls). It gets better as you complete more blocks.
+
+| Feature | Where | How it works |
+|---|---|---|
+| **Suggested next actions** | Insights panel | Ranks open, unblocked blocks by deadline urgency, priority, momentum (already in progress), how many blocks it unblocks, project focus and project risk. Every suggestion shows *why* it was ranked. |
+| **Project forecasts** | Insights panel, detail panel | Projects a finish date from your completion pace over the last 14 days (or average pace since start) and compares it with the deadline: *on track*, *at risk* (up to a week late), *off track*, *overdue*. |
+| **Duration estimates** | Detail panel | k-nearest-neighbour regression over TF-IDF text similarity of your completed blocks, falling back to blocks of the same type, then to your overall median. |
+| **Honest evaluation** | Insights panel | The duration model is scored by leave-one-out mean absolute error against a plain-median baseline, and the panel says whether it is actually beating the baseline. Nothing is evaluated until there are at least 5 completed blocks. |
+| **Patterns** | Insights panel | Weekly completion sparkline (8 weeks), most productive weekday, on-time rate, typical time to complete, and in-progress blocks idle for 2+ weeks. |
+| **Tag suggestions and duplicate detection** | New/edit block dialog | As you type, similar existing blocks vote for tags; a near-identical block (cosine similarity ≥ 0.75) shows a duplicate warning. |
+| **Similar blocks** | Detail panel | Related blocks in any project, for reuse and cross-reference. |
+| **Offline quick add** | Toolbar (<kbd>Q</kbd>) | Rule-based parser for `#tags`, `!high` / `!low` / `p1`–`p5`, `today`, `tomorrow`, `friday`, `next week`, `end of month`, `in 3 days`, ISO dates, and `started`. |
+
+**2. Claude AI: optional, opt-in.** Uses Anthropic's Claude through the official `anthropic` SDK (`backend/ai.py`) with structured outputs, so replies are validated against a schema and re-checked by the server (dates, priorities, parent IDs and focus items must exist in your tracker).
+
+| Feature | Where | What you get |
+|---|---|---|
+| **Smart quick add** | Toolbar (<kbd>Q</kbd>) | One sentence such as “finish chapter 3 of the ML course by next friday, important” becomes a prefilled block, placed under the most fitting existing block. You review it in the normal dialog before saving. Falls back to the offline parser if Claude is unavailable. |
+| **AI breakdown** | Detail panel “✦ Break down” (<kbd>B</kbd>) | Proposes 3–8 concrete sub-blocks with estimates, avoiding duplicates of existing children. Edit titles, untick what you don't want, then add the rest in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). |
+| **Weekly review** | Insights panel “✦ Weekly review” | A short coaching review from your week's facts: wins, what's stuck, 2–4 focus items picked only from your actual blocks (clickable), one piece of advice and a reflection question. |
+
+**Turning Claude on:** set `ANTHROPIC_API_KEY` (Railway: *Variables*; locally: `.env` or your shell). On your own computer you can sign in instead with `ant auth login`, or set `ANTHROPIC_API_KEY` there too. Without a key, AI buttons are disabled with an explanation and everything else works. `DISCLOSURE_AI=off` turns Claude off even with a key; `DISCLOSURE_AI_MODEL` changes the model (default `claude-opus-5-5`). Requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
+
+**Privacy and cost:** only what a feature needs is sent: block titles, descriptions, statuses, dates and paths (and, for the weekly review, a summary of the week's activity). **Notes are never sent.** Each action is one API request billed to your Anthropic account; the weekly review and breakdown are the largest, and quick add uses low effort to stay cheap and fast.
 
 ## Run locally
 
@@ -77,6 +106,9 @@ CI (`.github/workflows/ci.yml`) runs the same checks on every push and pull requ
 | `SESSION_TTL_HOURS` | No | Idle session lifetime, 1–720 hours; defaults to 168 (7 days). Active sessions renew automatically up to a 30-day absolute limit. |
 | `GOAL_TRACKER_AUTO_BACKUP_HOURS` | No | Interval for automatic verified backups; defaults to 24. `0` disables them. |
 | `GOAL_TRACKER_BACKUP_RETENTION` | No | Number of timestamped local backups to keep; defaults to 14. |
+| `ANTHROPIC_API_KEY` | No | Enables the optional Claude features (smart quick add, AI breakdown, weekly review). |
+| `DISCLOSURE_AI` | No | `off` disables Claude even when a key is present; `on` forces it on when credentials come from `ant auth login`. |
+| `DISCLOSURE_AI_MODEL` | No | Claude model ID; defaults to `claude-opus-5-5`. |
 
 S3 credentials are obtained through the standard AWS SDK credential chain (for example, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables or an assigned role). Credentials are never stored in source code or printed by the backup command. Remote backup configuration is optional and is not required for application startup.
 
@@ -156,8 +188,9 @@ Local SQLite database
 - **UI:** Static, dependency-free frontend in `frontend/`; project workspaces render their existing node hierarchy as an interactive, top-down SVG tree.
 - **Layout:** A deterministic bottom-up subtree-width algorithm centers parents over their descendants and prevents sibling-subtree overlap. Legacy canvas-coordinate fields remain intact for data compatibility but do not determine tree positions.
 - **Authentication:** one configured Argon2id password hash, short-lived server-side sessions, HTTP-only session cookies, an independent CSRF token, and bounded login attempts. Passwords and session secrets never reach frontend JavaScript.
-- **Future modules:** analytics, AI suggestions, ML predictions, and graph analysis should consume tracker history and return recommendations. They must not update authoritative state without user approval.
-- **Local-first boundary:** single-password authentication only; no cloud sync, model calls, telemetry, or filesystem attachment reads. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
+- **Insights engine:** `backend/insights.py` reads the tree and event history once per request and computes rankings, forecasts, patterns, TF-IDF similarity and duration estimates in memory. It is read-only.
+- **AI assistance:** `backend/ai.py` wraps Claude structured outputs. Endpoints return proposals only; saving goes through the normal node endpoints after user review. Errors (no key, rate limits, refusals, outages) become clear messages, and quick add falls back to the offline parser.
+- **Local-first boundary:** single-password authentication only; no cloud sync, telemetry, or filesystem attachment reads. The only outbound model calls are the opt-in Claude features above. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
 
 ## Database schema
 
@@ -225,6 +258,14 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `POST /api/trash/{event_id}/restore` | Restore a deleted subtree with its original IDs, dependencies and history links. |
 | `GET /api/export?include_history=true` | Download every node, dependency and event as JSON. |
 | `POST /api/import` | Import an export as new project copies with fresh IDs (16 MB limit; prerequisite cycles are skipped). |
+| `GET /api/insights?today=...&tz_offset=...` | Local ML overview: ranked next actions with reasons, project forecasts, patterns and duration-model evaluation. |
+| `GET /api/nodes/{id}/insights` | Forecast, duration estimate, similar blocks and suggested tags for one block. |
+| `GET /api/insights/suggest?title=...&description=...&tags=...` | Tag suggestions and similar/duplicate blocks for text being typed. |
+| `POST /api/assist/parse` | Turn one line of text into a draft block (Claude when enabled, offline rules otherwise). Never saves. |
+| `GET /api/ai/status` | Whether Claude features are enabled, and why not. |
+| `POST /api/ai/nodes/{id}/breakdown` | Claude proposes sub-blocks for a block. Never saves. |
+| `POST /api/ai/review` | Claude writes a weekly review from computed facts. Never saves. |
+| `POST /api/nodes/{id}/children` | Create several children at once in one transaction (used to accept a breakdown). |
 
 Status values are `not_started`, `in_progress`, `blocked`, `completed`, `paused`, and `cancelled`. Invalid values, missing IDs, invalid parent moves, and dependency cycles return explicit HTTP errors.
 
@@ -271,8 +312,8 @@ Interaction feedback is inline for load failures, empty projects/search results,
 1. **Core tracker (implemented):** SQLite model, hierarchy/dependency CRUD, cycle checks, state history, progress aggregation, local browser UI.
 2. **Visualization (core implemented):** project-scoped vertical tree, pan/zoom, collapse/expand, deterministic branch layout, selection and details. Alternate graph layouts, explicit dependency arrows, and virtualization of very large expanded trees remain follow-ups.
 3. **Analytics:** planned/actual tracking, time logs, postponements, deadline-change history, deterministic dependency and progress analysis.
-4. **AI assistance:** editable decomposition proposals and validated natural-language operations, with confirmation for consequential changes.
-5. **Custom ML:** duration/delay/ranking/forecasting/pattern baselines, only after sufficient historical observations and independent evaluation.
+4. **AI assistance (implemented):** editable Claude breakdown proposals, natural-language quick add and weekly review, all confirmed by the user before anything is saved.
+5. **Custom ML (first models implemented):** next-action ranking, pace forecasts, kNN duration estimates evaluated against a median baseline, pattern mining and tag/duplicate suggestions. Delay prediction and ranking-quality metrics from recommendation acceptance remain follow-ups.
 6. **Advanced intelligence:** critical-path analysis, what-if simulation, adaptive schedule recommendations; recommendations remain user-approved.
 
 ## Testing strategy
@@ -280,4 +321,5 @@ Interaction feedback is inline for load failures, empty projects/search results,
 - **Backend unit/API tests (`tests/test_tracker.py`, `tests/test_features.py`):** progress semantics, query-count regression, deep-tree handling, trash/restore, agenda grouping and streaks, export/import round trip, session renewal and multi-device sessions, scheduled backups and pruning, CRUD validation, nested hierarchy serialization, aggregation policies, status/progress history, move-cycle protection, subtree deletion history retention, dependency cycle checks, canvas-coordinate persistence, additive migration, and layout reset.
 - **Frontend checks:** Node layout tests cover empty, deep, uneven, large-sibling, collapsed, malformed, and wide trees; browser smoke tests cover selection/details, pan/zoom, branch controls, centering, and responsive positioning.
 - **Integration checks:** API operations against isolated temporary SQLite databases; verify transactions and event persistence.
-- **Future AI/ML evaluation:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.
+- **AI/ML tests (`tests/test_ai_insights.py`):** tokenizer and TF-IDF, offline quick-add parsing, duration model and its baseline evaluation, forecast risk levels, next-action ranking, patterns, suggestions and duplicates, and every Claude endpoint against a fake client (prompt contents, effort, fallbacks, output validation, invented IDs rejected, refusals, auth and rate-limit errors, offline fallback).
+- **AI/ML evaluation policy:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.

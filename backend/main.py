@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import json
 import hmac
 import logging
@@ -33,7 +34,9 @@ from backend.auth import (
     renew_session,
     token_digest,
 )
+from backend import ai
 from backend.backup import run_scheduled_backup
+from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
 
@@ -1674,6 +1677,252 @@ def import_data(payload: ImportPayload) -> dict[str, Any]:
         "dependencies_imported": imported_dependencies,
         "dependencies_skipped": skipped,
     }
+
+
+# --------------------------------------------------------------------------
+# Insights (local ML, always available) and AI assistance (Claude, optional).
+# Neither ever changes tracker data on its own: they return proposals that the
+# user reviews and saves through the normal node endpoints.
+# --------------------------------------------------------------------------
+def _resolve_today(today: str | None, tz_offset: int) -> tuple[date, timedelta]:
+    offset = timedelta(minutes=tz_offset)
+    try:
+        current = date.fromisoformat(today) if today else (datetime.now(timezone.utc) - offset).date()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="today must use the YYYY-MM-DD format") from exc
+    return current, offset
+
+
+@app.get("/api/insights")
+def insights_overview(
+    today: str | None = Query(default=None, max_length=10),
+    tz_offset: int = Query(default=0, ge=-840, le=840),
+    aggregation: Literal["equal", "weighted"] = "equal",
+) -> dict[str, Any]:
+    current, offset = _resolve_today(today, tz_offset)
+    with connect() as connection:
+        engine = InsightEngine.load(connection, aggregation, today=current)
+    return engine.overview(offset)
+
+
+@app.get("/api/nodes/{node_id}/insights")
+def node_insights(
+    node_id: str,
+    today: str | None = Query(default=None, max_length=10),
+    tz_offset: int = Query(default=0, ge=-840, le=840),
+    aggregation: Literal["equal", "weighted"] = "equal",
+) -> dict[str, Any]:
+    current, _ = _resolve_today(today, tz_offset)
+    with connect() as connection:
+        get_node(connection, node_id)
+        engine = InsightEngine.load(connection, aggregation, today=current)
+    return engine.node_insights(node_id)
+
+
+@app.get("/api/insights/suggest")
+def suggest_for_text(
+    title: str = Query(default="", max_length=300),
+    description: str = Query(default="", max_length=2000),
+    tags: str = Query(default="", max_length=2000),
+    exclude_id: str | None = Query(default=None, max_length=200),
+) -> dict[str, Any]:
+    existing = [tag.strip() for tag in tags.split(",") if tag.strip()]
+    if not (title.strip() or description.strip()):
+        return {"tags": [], "similar": []}
+    with connect() as connection:
+        engine = InsightEngine.load(connection)
+    return engine.suggest(f"{title} {title} {description} {' '.join(existing)}", exclude_id, existing)
+
+
+@app.get("/api/ai/status")
+def ai_status() -> dict[str, Any]:
+    settings = ai.ai_settings()
+    return {"enabled": settings["enabled"], "model": settings["model"] if settings["enabled"] else None,
+            "reason": settings["reason"]}
+
+
+def _ai_failure(exc: ai.AIError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+class QuickAddPayload(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    project_id: str | None = Field(default=None, max_length=200)
+    today: str | None = Field(default=None, max_length=10)
+    use_ai: bool = True
+
+
+@app.post("/api/assist/parse")
+def assist_parse(payload: QuickAddPayload) -> dict[str, Any]:
+    """Turn one line of text into a draft block (Claude when enabled, rules otherwise)."""
+    current, _ = _resolve_today(payload.today, 0)
+    candidates: list[dict[str, str]] = []
+    with connect() as connection:
+        tree = NodeTree.load(connection)
+        if payload.project_id and payload.project_id in tree.rows:
+            project_id = tree.project_of(payload.project_id)
+            for node_id in tree.subtree_ids(project_id)[:150]:
+                candidates.append({"id": node_id, "path": " / ".join(tree.path(node_id))})
+    notice = None
+    if payload.use_ai and ai.ai_settings()["enabled"]:
+        try:
+            return {"source": "claude", "notice": None, "draft": ai.parse_quick_add(payload.text, current, candidates)}
+        except ai.AIError as exc:
+            notice = f"{exc.detail}. Used the offline parser instead."
+    draft = parse_quick_add(payload.text, current)
+    return {"source": "rules", "notice": notice, "draft": draft}
+
+
+class BreakdownPayload(BaseModel):
+    guidance: str = Field(default="", max_length=1000)
+    today: str | None = Field(default=None, max_length=10)
+
+
+@app.post("/api/ai/nodes/{node_id}/breakdown")
+def ai_breakdown(node_id: str, payload: BreakdownPayload) -> dict[str, Any]:
+    current, _ = _resolve_today(payload.today, 0)
+    with connect() as connection:
+        get_node(connection, node_id)
+        tree = NodeTree.load(connection)
+    row = tree.rows[node_id]
+    context = {
+        "title": row["title"],
+        "description": row["description"],
+        "status": row["status"],
+        "due_date": row["due_date"],
+        "path": " / ".join(tree.path(node_id)),
+        "existing_children": [child["title"] for child in tree.children.get(node_id, [])],
+    }
+    try:
+        return ai.propose_breakdown(context, payload.guidance.strip(), current)
+    except ai.AIError as exc:
+        raise _ai_failure(exc) from exc
+
+
+class ReviewPayload(BaseModel):
+    today: str | None = Field(default=None, max_length=10)
+    tz_offset: int = Field(default=0, ge=-840, le=840)
+
+
+@app.post("/api/ai/review")
+def ai_review(payload: ReviewPayload) -> dict[str, Any]:
+    current, offset = _resolve_today(payload.today, payload.tz_offset)
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    with connect() as connection:
+        engine = InsightEngine.load(connection, today=current)
+        events = connection.execute(
+            "SELECT event_type, node_id, node_title, to_value FROM events WHERE created_at >= ?", (week_ago,)
+        ).fetchall()
+    tree = engine.tree
+
+    def label(node_id: str) -> str:
+        project = tree.rows[tree.project_of(node_id)]["title"]
+        title = tree.rows[node_id]["title"]
+        return title if project == title else f"{title} ({project})"
+
+    completed = sorted({
+        label(event["node_id"]) for event in events
+        if event["event_type"] == "status.changed" and event["to_value"] == '"completed"'
+        and event["node_id"] in tree.rows and tree.rows[event["node_id"]]["status"] == "completed"
+    })
+    counts = Counter(event["event_type"] for event in events)
+    overview = engine.overview(offset)
+    overdue = [
+        f"{label(node_id)} - due {row['due_date']}" for node_id, row in tree.rows.items()
+        if row["status"] in OPEN_STATUSES and row["due_date"] and row["due_date"] < current.isoformat()
+    ][:10]
+    candidates = {item["id"]: item["title"] for item in overview["next_actions"]}
+    candidate_lines = [
+        f"{item['id']}: {item['title']} - {', '.join(item['reasons'])}" for item in overview["next_actions"]
+    ]
+    for node_id, row in tree.rows.items():
+        if len(candidates) >= 12:
+            break
+        if row["status"] in OPEN_STATUSES and row["due_date"] and row["due_date"] < current.isoformat() \
+                and node_id not in candidates:
+            candidates[node_id] = row["title"]
+            candidate_lines.append(f"{node_id}: {row['title']} - overdue")
+    patterns = overview["patterns"]
+    facts = {
+        "completed": completed[:20],
+        "activity_summary": (
+            f"{counts['node.created']} blocks created, {counts['status.changed']} status changes, "
+            f"{counts['progress.updated']} progress updates, {len(events)} recorded actions in total"
+        ),
+        "overdue": overdue,
+        "stale": [f"{item['title']} - idle {item['idle_days']} days" for item in patterns["stale"]],
+        "blocked": [label(node_id) for node_id, row in tree.rows.items() if row["status"] == "blocked"][:10],
+        "forecasts": [
+            f"{item['title']}: {round(item['progress'])}% done, risk {item['risk']}"
+            + (f", projected finish {item['eta']}" if item["eta"] else "")
+            + (f", due {item['due_date']}" if item["due_date"] else "")
+            for item in overview["project_forecasts"]
+        ],
+        "patterns": (
+            f"weekly completions (oldest first) {[week['completed'] for week in patterns['weekly_completions']]}; "
+            f"best weekday {patterns['best_weekday'] or 'unknown'}; "
+            f"on-time rate {patterns['on_time_rate'] if patterns['on_time_rate'] is not None else 'unknown'}; "
+            f"median days to complete {patterns['median_days_to_complete'] or 'unknown'}"
+        ),
+        "candidates": candidate_lines,
+        "candidate_ids": candidates,
+    }
+    try:
+        review = ai.weekly_review(facts, current)
+    except ai.AIError as exc:
+        raise _ai_failure(exc) from exc
+    for item in review["focus"]:
+        item["project_id"] = tree.project_of(item["node_id"])
+    return review
+
+
+class BulkChild(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=5000)
+    node_type: str = Field(default="task", min_length=1, max_length=80)
+    priority: int = Field(default=3, ge=1, le=5)
+    estimated_days: float | None = Field(default=None, ge=0, le=3650)
+
+
+class BulkChildrenPayload(BaseModel):
+    blocks: list[BulkChild] = Field(min_length=1, max_length=50)
+    source: Literal["ai", "manual"] = "manual"
+
+
+@app.post("/api/nodes/{node_id}/children", status_code=201)
+def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any]:
+    """Create several children at once (used to accept an AI breakdown)."""
+    now = utc_now()
+    created = []
+    with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        get_node(connection, node_id)
+        position = connection.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id = ?", (node_id,)
+        ).fetchone()[0]
+        for block in payload.blocks:
+            title = block.title.strip()
+            if not title:
+                raise HTTPException(status_code=422, detail="title cannot be blank")
+            child_id = str(uuid.uuid4())
+            metadata: dict[str, Any] = {"source": payload.source}
+            if block.estimated_days is not None:
+                metadata["estimated_days"] = block.estimated_days
+            connection.execute(
+                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
+                (
+                    child_id, title, block.description, block.node_type, node_id, position, "not_started",
+                    None, block.priority, None, None, "[]", "", "[]", encode(metadata), None, None, now, now,
+                ),
+            )
+            record_event(
+                connection, child_id, title, "node.created",
+                to_value={"title": title, "parent_id": node_id, "node_type": block.node_type},
+                note="ai breakdown" if payload.source == "ai" else "",
+            )
+            created.append(child_id)
+            position += 1
+    return {"parent_id": node_id, "created": created}
 
 
 @app.get("/")

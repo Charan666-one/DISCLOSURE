@@ -27,8 +27,60 @@ REQUIRED_COLUMNS = {
 }
 
 
+BACKUP_NAME_PATTERN = re.compile(r"^disclosure-\d{8}T\d{6}\.\d{6}Z\.sqlite3$")
+
+
 class BackupUploadError(RuntimeError):
     pass
+
+
+def list_backups(backup_directory: Path) -> list[Path]:
+    """Return timestamped backups, newest first."""
+    directory = backup_directory.expanduser()
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (path for path in directory.iterdir() if path.is_file() and BACKUP_NAME_PATTERN.match(path.name)),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+
+
+def prune_backups(backup_directory: Path, retention: int) -> list[Path]:
+    """Delete the oldest timestamped backups beyond ``retention``; return deleted paths."""
+    if retention < 1:
+        raise ValueError("Backup retention must keep at least one backup")
+    removed = list_backups(backup_directory)[retention:]
+    for path in removed:
+        path.unlink(missing_ok=True)
+    return removed
+
+
+def latest_backup_age_seconds(backup_directory: Path, now: float | None = None) -> float | None:
+    backups = list_backups(backup_directory)
+    if not backups:
+        return None
+    current = datetime.now(timezone.utc).timestamp() if now is None else now
+    stamp = datetime.strptime(backups[0].name[len("disclosure-"):-len(".sqlite3")], "%Y%m%dT%H%M%S.%fZ")
+    return current - stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
+def run_scheduled_backup(settings: Settings) -> Path | None:
+    """Create a verified local backup if the newest one is older than the interval.
+
+    Used by the application's background scheduler. Remote upload is attempted
+    when configured; failures are raised so the caller can log them.
+    """
+    if settings.auto_backup_hours <= 0 or not settings.database_path.exists():
+        return None
+    age = latest_backup_age_seconds(settings.backup_directory)
+    if age is not None and age < settings.auto_backup_hours * 3600:
+        return None
+    backup_path = create_backup(settings.database_path, settings.backup_directory)
+    prune_backups(settings.backup_directory, settings.backup_retention)
+    if settings.remote_backup_bucket:
+        upload_independent_backup(backup_path, settings)
+    return backup_path
 
 
 def _readonly_connection(path: Path) -> sqlite3.Connection:
@@ -191,6 +243,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create, validate, or restore DISCLOSURE SQLite backups.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("create", help="Create a timestamped SQLite backup")
+    commands.add_parser("list", help="List local backups, newest first")
+    prune_parser = commands.add_parser("prune", help="Delete old local backups beyond the retention count")
+    prune_parser.add_argument("--keep", type=int, default=None, help="Backups to keep (default: GOAL_TRACKER_BACKUP_RETENTION)")
     verify_parser = commands.add_parser("verify", help="Check a backup's integrity")
     verify_parser.add_argument("backup", type=Path)
     restore_parser = commands.add_parser("restore", help="Restore a backup while the app is stopped")
@@ -215,6 +270,16 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 1
                 print(f"Independent backup uploaded to {remote_path}")
+        elif args.command == "list":
+            backups = list_backups(settings.backup_directory)
+            if not backups:
+                print(f"No backups in {settings.backup_directory}")
+            for path in backups:
+                print(f"{path}  {path.stat().st_size / 1024:.1f} KiB")
+        elif args.command == "prune":
+            keep = settings.backup_retention if args.keep is None else args.keep
+            removed = prune_backups(settings.backup_directory, keep)
+            print(f"Removed {len(removed)} old backup(s); kept up to {keep}.")
         elif args.command == "verify":
             verify_backup(args.backup)
             print("Backup integrity verified.")

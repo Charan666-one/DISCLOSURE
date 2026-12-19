@@ -10,6 +10,7 @@
     <link rel="stylesheet" href="/static/styles.css">
     <link rel="stylesheet" href="/static/progress-map.css">
     <link rel="stylesheet" href="/static/disclosure-theme.css">
+    <link rel="stylesheet" href="/static/focus.css">
   </head>
   <body>
     <section id="login-screen" class="login-screen hidden" aria-labelledby="login-title">
@@ -29,7 +30,21 @@
       <header class="topbar">
         <a class="brand" href="/" aria-label="DISCLOSURE home"><img class="brand-logo" src="/static/disclosure-mark.png" alt=""><span>DISCLOSURE</span></a>
         <div class="topbar-center" aria-label="Privacy status"><span class="sync-dot"></span><span>Private session</span></div>
-        <div class="topbar-actions"><button id="logout" class="button button-quiet">Sign out</button><button id="top-new-project" class="button button-dark">＋ New project</button></div>
+        <div class="topbar-actions">
+          <details class="menu" id="data-menu">
+            <summary class="button button-quiet" aria-label="More actions">More <span aria-hidden="true">⌄</span></summary>
+            <div class="menu-panel" role="menu">
+              <button type="button" role="menuitem" id="open-trash">Recently deleted</button>
+              <button type="button" role="menuitem" id="export-data">Export data (JSON)</button>
+              <button type="button" role="menuitem" id="import-data">Import data…</button>
+              <button type="button" role="menuitem" id="open-shortcuts">Keyboard shortcuts <kbd>?</kbd></button>
+              <hr>
+              <button type="button" role="menuitem" id="logout">Sign out</button>
+            </div>
+          </details>
+          <input id="import-file" type="file" accept="application/json,.json" class="hidden" aria-hidden="true" tabindex="-1">
+          <button id="top-new-project" class="button button-dark">＋ New project</button>
+        </div>
       </header>
       <main>
         <section class="welcome">
@@ -39,13 +54,28 @@
             <p class="welcome-copy">A private, living map for the goals that matter to you. You shape the path; DISCLOSURE keeps your progress clear.</p>
           </div>
           <div class="overview" aria-label="Goal overview">
-            <div class="overview-stat"><span class="stat-number" id="goal-count">0</span><span class="stat-label">ROOT GOALS</span></div>
+            <div class="overview-stat"><span class="stat-number" id="goal-count">0</span><span class="stat-label">PROJECTS</span></div>
             <div class="overview-divider"></div>
             <div class="overview-stat"><span class="stat-number" id="active-count">0</span><span class="stat-label">IN MOTION</span></div>
             <div class="overview-divider"></div>
-            <div class="overview-stat"><span class="stat-number" id="complete-count">0</span><span class="stat-label">COMPLETED</span></div>
+            <div class="overview-stat"><span class="stat-number" id="complete-count">0</span><span class="stat-label">DONE THIS WEEK</span></div>
+            <div class="overview-divider"></div>
+            <div class="overview-stat"><span class="stat-number" id="streak-count">0</span><span class="stat-label">DAY STREAK</span></div>
           </div>
           <div class="disclosure-art" aria-hidden="true"><span class="disclosure-ring ring-one"></span><span class="disclosure-ring ring-two"></span><span class="disclosure-core"></span><span class="disclosure-star star-one">✳</span><span class="disclosure-star star-two">✦</span></div>
+        </section>
+
+        <section id="focus-panel" class="focus-panel" aria-labelledby="focus-heading">
+          <div class="focus-header">
+            <div><p class="eyebrow">TODAY'S FOCUS</p><h2 id="focus-heading">What needs you next</h2></div>
+            <button id="focus-toggle" class="text-button" aria-expanded="true" aria-controls="focus-body">Hide</button>
+          </div>
+          <div id="focus-body" class="focus-grid">
+            <div class="focus-column focus-overdue"><h3>Overdue <span class="focus-count" id="focus-count-overdue">0</span></h3><ul id="focus-overdue" class="focus-list"></ul></div>
+            <div class="focus-column focus-soon"><h3>Due in 7 days <span class="focus-count" id="focus-count-due_soon">0</span></h3><ul id="focus-due_soon" class="focus-list"></ul></div>
+            <div class="focus-column focus-doing"><h3>In motion <span class="focus-count" id="focus-count-in_progress">0</span></h3><ul id="focus-in_progress" class="focus-list"></ul></div>
+            <div class="focus-column focus-blocked"><h3>Blocked <span class="focus-count" id="focus-count-blocked">0</span></h3><ul id="focus-blocked" class="focus-list"></ul></div>
+          </div>
         </section>
 
         <section class="project-toolbar" aria-label="Project workspace">
@@ -61,7 +91,7 @@
               <button id="aggregation-toggle" class="text-button" title="Switch progress calculation" aria-pressed="false">Equal weight <span>⌄</span></button>
             </div>
             <div class="map-toolbar">
-              <label class="search-box"><span aria-hidden="true">⌕</span><input id="map-search" type="search" placeholder="Find a block in this project" aria-label="Search progress blocks"><kbd>⌘ K</kbd></label>
+              <label class="search-box"><span aria-hidden="true">⌕</span><input id="map-search" type="search" placeholder="Find a block in this project" aria-label="Search progress blocks"><kbd>/</kbd></label>
               <button id="add-block" class="button button-dark" disabled>＋ Add block</button>
               <button id="expand-all" class="map-tool-button" title="Expand every branch" aria-label="Expand all">Expand all</button>
               <button id="collapse-all" class="map-tool-button" title="Collapse every branch" aria-label="Collapse all">Collapse all</button>
@@ -87,7 +117,7 @@
                 <button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-level">100%</span><button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit-map" aria-label="Fit map to view">Fit</button>
               </div>
             </div>
-            <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block onto another to make it a child, or drag it across its level to reorder siblings. Drag the background to pan.</p>
+            <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block onto another to make it a child, or drag it across its level to reorder siblings. Drag the background to pan. Press <kbd>?</kbd> for keyboard shortcuts.</p>
           </div>
           <aside id="detail-panel" class="detail-panel" aria-live="polite">
             <div class="detail-placeholder"><span class="placeholder-star">✳</span><h3>Your goals, in focus.</h3><p>Select a node to see its details, progress, and history.</p></div>
@@ -132,6 +162,29 @@
         <p class="dialog-help">Dependencies are separate from parent/child structure. Prerequisite cycles are prevented.</p>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="cancel-dependency-dialog">Cancel</button><button type="submit" class="button button-dark">Add relationship</button></div>
       </form>
+    </dialog>
+    <dialog id="trash-dialog" aria-labelledby="trash-title">
+      <div class="dialog-header"><div><p class="eyebrow">LAST 30 DAYS</p><h2 id="trash-title">Recently deleted</h2></div><button type="button" class="icon-button" id="close-trash" aria-label="Close">×</button></div>
+      <p class="dialog-help">Deleted projects and blocks keep their children, links and history. Restore puts them back exactly where they were (or as a project if the parent is gone).</p>
+      <ul id="trash-list" class="trash-list"></ul>
+    </dialog>
+    <dialog id="shortcuts-dialog" aria-labelledby="shortcuts-title">
+      <div class="dialog-header"><div><p class="eyebrow">WORK FASTER</p><h2 id="shortcuts-title">Keyboard shortcuts</h2></div><button type="button" class="icon-button" id="close-shortcuts" aria-label="Close">×</button></div>
+      <dl class="shortcut-list">
+        <dt><kbd>/</kbd> <kbd>Ctrl K</kbd></dt><dd>Search this project</dd>
+        <dt><kbd>N</kbd></dt><dd>Add a child block to the selection</dd>
+        <dt><kbd>S</kbd></dt><dd>Add a sibling block</dd>
+        <dt><kbd>P</kbd></dt><dd>New project</dd>
+        <dt><kbd>E</kbd></dt><dd>Edit the selected block</dd>
+        <dt><kbd>C</kbd></dt><dd>Mark selected complete / reopen</dd>
+        <dt><kbd>Del</kbd></dt><dd>Delete the selected block (restorable)</dd>
+        <dt><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>Move to parent, child, or sibling</dd>
+        <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Previous / next project</dd>
+        <dt><kbd>F</kbd></dt><dd>Fit the map to the screen</dd>
+        <dt><kbd>.</kbd></dt><dd>Center the selected block</dd>
+        <dt><kbd>Ctrl Z</kbd></dt><dd>Undo the last change (including deletes)</dd>
+        <dt><kbd>?</kbd></dt><dd>Show this help</dd>
+      </dl>
     </dialog>
     <script type="module" src="/static/progress-map.js"></script>
   </body>

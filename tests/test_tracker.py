@@ -24,35 +24,6 @@ from backend.backup import (
 from backend.config import load_settings
 
 
-@pytest.fixture
-def unauthenticated_client(tmp_path, monkeypatch):
-    monkeypatch.setenv("GOAL_TRACKER_DB", str(tmp_path / "test.db"))
-    monkeypatch.setenv("APP_ENV", "development")
-    monkeypatch.setenv("AUTH_PASSWORD_HASH", PasswordHasher(time_cost=1, memory_cost=8192, parallelism=1).hash("test-password"))
-    monkeypatch.setenv("SESSION_SECRET", "test-session-secret-with-at-least-32-bytes")
-    monkeypatch.setenv("ALLOWED_HOSTS", "testserver")
-    monkeypatch.setenv(
-        "TRUSTED_ORIGINS",
-        "https://disclosure.example,http://localhost:8000,http://127.0.0.1:8000",
-    )
-    main.initialize_database()
-    with TestClient(main.app) as test_client:
-        yield test_client
-
-
-@pytest.fixture
-def client(unauthenticated_client):
-    csrf = unauthenticated_client.get("/api/auth/csrf").json()["csrf_token"]
-    response = unauthenticated_client.post(
-        "/api/auth/login",
-        json={"password": "test-password"},
-        headers={"X-CSRF-Token": csrf},
-    )
-    assert response.status_code == 200
-    unauthenticated_client.headers.update({"X-CSRF-Token": response.json()["csrf_token"]})
-    yield unauthenticated_client
-
-
 def create_node(client, title, **values):
     response = client.post("/api/nodes", json={"title": title, **values})
     assert response.status_code == 201
@@ -188,7 +159,7 @@ def test_list_nodes_rejects_corrupt_parent_cycle(client):
 def test_sibling_order_can_be_changed_and_move_appends(client):
     parent = create_node(client, "Parent")
     first = create_node(client, "First", parent_id=parent["id"])
-    second = create_node(client, "Second", parent_id=parent["id"])
+    create_node(client, "Second", parent_id=parent["id"])
     third = create_node(client, "Third", parent_id=parent["id"])
     moved = client.patch(f"/api/nodes/{third['id']}", json={"position": 0})
     assert moved.status_code == 200

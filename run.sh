@@ -41,11 +41,20 @@ if [ ! -f .env ]; then
 fi
 
 unset APP_ENV AUTH_PASSWORD_HASH SESSION_SECRET
-printf '%s\n' "Starting DISCLOSURE at http://127.0.0.1:8000 (press Ctrl+C to stop)."
+
+# Optional overrides: PORT=8080 ./run.sh, or NO_RELOAD=1 ./run.sh for a lighter process.
+PORT=${PORT:-8000}
+if [ "$PORT" != "8000" ] && [ -z "${TRUSTED_ORIGINS:-}" ] && ! grep -q '^TRUSTED_ORIGINS=' .env; then
+  export TRUSTED_ORIGINS="http://localhost:$PORT,http://127.0.0.1:$PORT"
+fi
+printf '%s\n' "Starting DISCLOSURE at http://127.0.0.1:$PORT (press Ctrl+C to stop)."
+if [ -n "${NO_RELOAD:-}" ]; then
+  exec "$PYTHON" -m uvicorn backend.main:app --env-file .env --host 127.0.0.1 --port "$PORT"
+fi
 exec "$PYTHON" -m uvicorn backend.main:app \
   --env-file .env \
   --reload \
   --reload-dir "$PROJECT_DIR/backend" \
   --reload-dir "$PROJECT_DIR/frontend" \
   --host 127.0.0.1 \
-  --port 8000
+  --port "$PORT"

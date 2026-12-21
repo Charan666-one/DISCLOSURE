@@ -316,3 +316,125 @@ def test_invalid_numeric_settings_are_rejected(monkeypatch):
         load_settings()
     monkeypatch.setenv("SESSION_TTL_HOURS", "24")
     assert load_settings().session_ttl_seconds == 86400
+
+
+# ---------------------------------------------------------------- bulk marking
+def find(nodes, node_id):
+    for node in nodes:
+        if node["id"] == node_id:
+            return node
+        found = find(node["children"], node_id)
+        if found:
+            return found
+    return None
+
+
+def test_bulk_status_marks_many_and_cascade_completes_open_descendants(client):
+    goal = create_node(client, "Goal")
+    phase = create_node(client, "Phase", parent_id=goal["id"])
+    open_task = create_node(client, "Open task", parent_id=phase["id"])
+    cancelled = create_node(client, "Dropped", parent_id=phase["id"], status="cancelled")
+    other = create_node(client, "Other", parent_id=goal["id"])
+
+    response = client.post("/api/bulk/status", json={
+        "changes": [{"id": phase["id"], "status": "completed"}, {"id": other["id"], "status": "in_progress"}],
+        "cascade": True,
+    })
+    assert response.status_code == 200, response.text
+    changed = {item["id"]: item for item in response.json()["changed"]}
+    assert set(changed) == {phase["id"], open_task["id"], other["id"]}
+    assert changed[open_task["id"]] == {"id": open_task["id"], "previous_status": "not_started", "status": "completed"}
+
+    nodes = tree(client)
+    assert find(nodes, open_task["id"])["status"] == "completed"
+    assert find(nodes, cancelled["id"])["status"] == "cancelled"  # closed blocks are left alone
+    assert find(nodes, phase["id"])["progress"] == 100
+    assert find(nodes, other["id"])["status"] == "in_progress"
+
+    # The returned previous statuses are exactly what undo sends back.
+    undo = [{"id": item["id"], "status": item["previous_status"]} for item in changed.values()]
+    assert client.post("/api/bulk/status", json={"changes": undo}).status_code == 200
+    nodes = tree(client)
+    assert find(nodes, phase["id"])["status"] == "not_started"
+    assert find(nodes, open_task["id"])["status"] == "not_started"
+
+
+def test_bulk_status_without_cascade_and_errors(client):
+    goal = create_node(client, "Goal")
+    child = create_node(client, "Child", parent_id=goal["id"])
+    response = client.post("/api/bulk/status", json={"changes": [{"id": goal["id"], "status": "completed"}]})
+    assert [item["id"] for item in response.json()["changed"]] == [goal["id"]]
+    assert find(tree(client), child["id"])["status"] == "not_started"
+    # Re-marking with the same status changes nothing.
+    same = client.post("/api/bulk/status", json={"changes": [{"id": goal["id"], "status": "completed"}]})
+    assert same.json()["changed"] == []
+    missing = client.post("/api/bulk/status", json={"changes": [{"id": "nope", "status": "completed"}]})
+    assert missing.status_code == 404
+    bad = client.post("/api/bulk/status", json={"changes": [{"id": goal["id"], "status": "done"}]})
+    assert bad.status_code == 422
+    history = client.get(f"/api/nodes/{goal['id']}/history").json()
+    assert any(event["event_type"] == "status.changed" for event in history)
+
+
+# ---------------------------------------------------------------- plan apply
+PLAN = [
+    {"title": "Foundations", "description": "Basics done.", "start_date": "2027-01-01", "due_date": "2027-01-31",
+     "depends_on_previous": False, "tasks": [
+         {"title": "Learn notation", "node_type": "research", "priority": 4, "estimated_days": 3,
+          "due_date": "2027-01-10", "subtasks": [{"title": "Read chapter 1", "estimated_days": 1},
+                                                 {"title": "Do exercises", "estimated_days": None}]},
+     ]},
+    {"title": "Practice", "start_date": "2027-02-01", "due_date": "2027-02-28", "depends_on_previous": True,
+     "tasks": [{"title": "Play daily", "node_type": "habit", "priority": 3}]},
+]
+
+
+def test_plan_apply_creates_project_tree_with_dependencies(client):
+    response = client.post("/api/plans/apply", json={
+        "project": {"title": "Learn piano", "description": "Grade 1", "start_date": "2027-01-01", "due_date": "2027-03-01"},
+        "phases": PLAN,
+    })
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["count"] == 7 and len(body["created"]) == 7
+    assert body["project_id"] == body["root_id"] and len(body["phase_ids"]) == 2
+
+    project = find(tree(client), body["project_id"])
+    assert project["node_type"] == "project" and project["due_date"] == "2027-03-01"
+    foundations, practice = project["children"]
+    assert foundations["node_type"] == "milestone" and foundations["priority"] == 4
+    task = foundations["children"][0]
+    assert (task["title"], task["node_type"], task["due_date"]) == ("Learn notation", "research", "2027-01-10")
+    assert task["metadata"]["estimated_days"] == 3 and task["metadata"]["source"] == "ai"
+    assert [sub["title"] for sub in task["children"]] == ["Read chapter 1", "Do exercises"]
+    dependencies = client.get(f"/api/nodes/{practice['id']}").json()["dependencies"]
+    assert [(dep["source_id"], dep["target_id"]) for dep in dependencies] == [(practice["id"], foundations["id"])]
+
+
+def test_plan_apply_under_existing_block_and_validation(client):
+    goal = create_node(client, "Goal")
+    create_node(client, "Existing step", parent_id=goal["id"])
+    response = client.post("/api/plans/apply", json={"parent_id": goal["id"], "phases": PLAN[:1], "source": "manual"})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["project_id"] is None and body["root_id"] == goal["id"] and body["count"] == 4
+    children = find(tree(client), goal["id"])["children"]
+    assert [child["title"] for child in children] == ["Existing step", "Foundations"]
+
+    both = client.post("/api/plans/apply", json={"parent_id": goal["id"], "project": {"title": "X"}, "phases": PLAN})
+    assert both.status_code == 422
+    neither = client.post("/api/plans/apply", json={"phases": PLAN})
+    assert neither.status_code == 422
+    assert client.post("/api/plans/apply", json={"parent_id": "missing", "phases": PLAN}).status_code == 404
+    bad_date = [{**PLAN[0], "due_date": "31/01/2027"}]
+    assert client.post("/api/plans/apply", json={"parent_id": goal["id"], "phases": bad_date}).status_code == 422
+    # A failed request leaves nothing half-created.
+    assert len(find(tree(client), goal["id"])["children"]) == 2
+
+
+def test_plan_apply_limits_size(client):
+    tasks = [{"title": f"Task {t}", "subtasks": [{"title": f"Step {k}"} for k in range(10)]} for t in range(20)]
+    phases = [{"title": f"Phase {p}", "tasks": tasks} for p in range(2)]  # 2 * (1 + 20 + 200) = 442
+    response = client.post("/api/plans/apply", json={"project": {"title": "Huge"}, "phases": phases})
+    assert response.status_code == 422
+    assert "400" in response.json()["detail"]

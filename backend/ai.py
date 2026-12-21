@@ -156,8 +156,8 @@ def ai_settings() -> dict[str, Any]:
 def _client(api_key: str | None = None):
     import anthropic
 
-    return anthropic.Anthropic(api_key=api_key, timeout=90.0, max_retries=2) if api_key else \
-        anthropic.Anthropic(timeout=90.0, max_retries=2)
+    return anthropic.Anthropic(api_key=api_key, timeout=300.0, max_retries=2) if api_key else \
+        anthropic.Anthropic(timeout=300.0, max_retries=2)
 
 
 def get_client(api_key: str | None = None):
@@ -169,8 +169,8 @@ def get_client(api_key: str | None = None):
 def _groq_client(api_key: str | None = None):
     import groq
 
-    return groq.Groq(api_key=api_key, timeout=60.0, max_retries=2) if api_key else \
-        groq.Groq(timeout=60.0, max_retries=2)
+    return groq.Groq(api_key=api_key, timeout=120.0, max_retries=2) if api_key else \
+        groq.Groq(timeout=120.0, max_retries=2)
 
 
 def get_groq_client(api_key: str | None = None):
@@ -178,24 +178,29 @@ def get_groq_client(api_key: str | None = None):
     return _groq_client(api_key)
 
 
-def _call(output_type: type[BaseModel], system: str, prompt: str, effort: str) -> BaseModel:
+def _call(
+    output_type: type[BaseModel], system: str, prompt: str, effort: str, max_tokens: int = 16000,
+    groq_effort: str | None = None,
+) -> BaseModel:
     settings = ai_settings()
     if not settings["enabled"]:
         raise AIError(503, settings["reason"])
     if settings["provider"] == "groq":
-        return _call_groq(output_type, system, prompt, effort, settings["model"], settings["api_key"])
-    return _call_anthropic(output_type, system, prompt, effort, settings["model"], settings["api_key"])
+        return _call_groq(output_type, system, prompt, groq_effort or effort, settings["model"], settings["api_key"], max_tokens)
+    return _call_anthropic(output_type, system, prompt, effort, settings["model"], settings["api_key"], max_tokens)
 
 
 def _call_anthropic(
-    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None
+    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None,
+    max_tokens: int = 16000,
 ) -> BaseModel:
     import anthropic
 
     try:
         response = get_client(api_key).beta.messages.parse(
             model=model,
-            max_tokens=16000,
+            # Non-streaming requests must stay under the SDK's long-request threshold.
+            max_tokens=min(max_tokens, 20000),
             system=system,
             messages=[{"role": "user", "content": prompt}],
             output_format=output_type,
@@ -252,46 +257,97 @@ def strict_schema(output_type: type[BaseModel]) -> dict[str, Any]:
 
 
 def _call_groq(
-    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None
+    output_type: type[BaseModel], system: str, prompt: str, effort: str, model: str, api_key: str | None,
+    max_tokens: int = 16000,
 ) -> BaseModel:
     import groq
 
     options: dict[str, Any] = {}
     if model.startswith("openai/gpt-oss"):
         options["reasoning_effort"] = effort  # low / medium / high on reasoning models
-    try:
-        response = get_groq_client(api_key).chat.completions.create(
-            model=model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {"name": output_type.__name__, "strict": True, "schema": strict_schema(output_type)},
-            },
-            max_completion_tokens=8000,
-            **options,
-        )
-    except groq.AuthenticationError as exc:
-        raise AIError(503, "The Groq API key was rejected; check it in More → AI settings") from exc
-    except groq.PermissionDeniedError as exc:
-        raise AIError(503, "The Groq API key cannot use this model") from exc
-    except groq.RateLimitError as exc:
-        raise AIError(429, "Groq is rate limited right now; try again in a minute") from exc
-    except groq.BadRequestError as exc:
-        logger.error("Groq rejected the request", extra={"error_type": type(exc).__name__})
-        raise AIError(502, "Groq could not process this request; try again or rephrase it") from exc
-    except groq.APIStatusError as exc:
-        raise AIError(502, f"Groq is unavailable ({exc.status_code}); try again later") from exc
-    except groq.APIConnectionError as exc:
-        raise AIError(503, "Could not reach the Groq API from the server") from exc
+    # Groq counts max_completion_tokens against the per-minute token limit (8,000 on the free tier) and
+    # refuses oversized requests with 413 before generating anything, so keep the reservation modest.
+    limit = min(max_tokens, GROQ_MAX_COMPLETION_TOKENS)
+    shrunk = False
+    # Groq occasionally produces output that fails its own schema check (a one-off sampling slip);
+    # one automatic retry turns most of those into a normal answer.
+    slip_retried = False
+    for _attempt in range(3):
+        try:
+            response = get_groq_client(api_key).chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": output_type.__name__, "strict": True, "schema": strict_schema(output_type)},
+                },
+                max_completion_tokens=limit,
+                **options,
+            )
+        except groq.AuthenticationError as exc:
+            raise AIError(503, "The Groq API key was rejected; check it in More → AI settings") from exc
+        except groq.PermissionDeniedError as exc:
+            raise AIError(503, "The Groq API key cannot use this model") from exc
+        except groq.RateLimitError as exc:
+            raise AIError(429, "Groq is rate limited right now; try again in a minute") from exc
+        except groq.BadRequestError as exc:
+            if "max completion tokens" in str(exc):
+                raise AIError(502, "The answer was too long to finish; try again, or ask for a smaller scope") from exc
+            code = _groq_error_code(exc)
+            retry = not slip_retried and code in GROQ_RETRYABLE_CODES
+            logger.warning("Groq rejected the request", extra={"error_type": type(exc).__name__, "error_code": code, "retrying": retry})
+            if retry:
+                slip_retried = True
+                continue
+            raise AIError(502, "Groq could not process this request; try again or rephrase it") from exc
+        except groq.APIStatusError as exc:
+            if exc.status_code == 413:
+                logger.warning("Groq request exceeds the token limit", extra={"max_completion_tokens": limit})
+                if not shrunk and limit > 3000:
+                    # The check depends on recent usage; a short pause and a smaller reservation usually pass,
+                    # while still leaving room for a full plan (about 4,500 tokens).
+                    limit, shrunk = max(3000, limit * 3 // 4), True
+                    time.sleep(GROQ_RETRY_PAUSE_SECONDS)
+                    continue
+                raise AIError(429, "This is more than your Groq plan allows per minute; wait a minute and "
+                                   "try again, or ask for a smaller scope") from exc
+            raise AIError(502, f"Groq is unavailable ({exc.status_code}); try again later") from exc
+        except groq.APIConnectionError as exc:
+            raise AIError(503, "Could not reach the Groq API from the server") from exc
 
-    choice = response.choices[0] if response.choices else None
-    content = choice.message.content if choice else None
-    if choice is None or choice.finish_reason == "length" or not content:
-        raise AIError(502, "Groq returned an incomplete answer; try again")
-    try:
-        return output_type.model_validate_json(content)
-    except ValidationError as exc:
-        raise AIError(502, "Groq returned an answer in the wrong format; try again") from exc
+        choice = response.choices[0] if response.choices else None
+        content = choice.message.content if choice else None
+        if choice is not None and choice.finish_reason == "length":
+            raise AIError(502, "Groq returned an incomplete answer; try again")
+        if choice is None or not content:
+            if not slip_retried:
+                slip_retried = True
+                continue
+            raise AIError(502, "Groq returned an incomplete answer; try again")
+        try:
+            return output_type.model_validate_json(content)
+        except ValidationError as exc:
+            if not slip_retried:
+                slip_retried = True
+                logger.warning("Groq answer failed validation; retrying")
+                continue
+            raise AIError(502, "Groq returned an answer in the wrong format; try again") from exc
+    raise AIError(502, "Groq could not produce an answer; try again")  # pragma: no cover
+
+
+GROQ_MAX_COMPLETION_TOKENS = 8000
+GROQ_RETRY_PAUSE_SECONDS = 3
+GROQ_RETRYABLE_CODES = {"json_validate_failed", "output_parse_failed", "tool_use_failed"}
+
+
+def _groq_error_code(exc: Exception) -> str | None:
+    """The machine-readable code of a Groq error (never the generated text, which can hold user data)."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            return error["code"]
+    return None
 
 
 class ConnectionCheck(BaseModel):
@@ -494,4 +550,156 @@ def weekly_review(facts: dict[str, Any], today: date) -> dict[str, Any]:
         ][:4],
         "advice": review.advice.strip(),
         "reflection_question": review.reflection_question.strip(),
+    }
+
+
+# ------------------------------------------------------------ full project plan
+class PlanSubtask(BaseModel):
+    title: str
+    estimated_days: float | None
+
+
+class PlanTask(BaseModel):
+    title: str
+    description: str
+    node_type: str
+    priority: int
+    estimated_days: float | None
+    due_date: str | None
+    subtasks: list[PlanSubtask]
+
+
+class PlanPhase(BaseModel):
+    title: str
+    description: str
+    start_date: str | None
+    due_date: str | None
+    depends_on_previous: bool
+    tasks: list[PlanTask]
+
+
+class ProjectPlan(BaseModel):
+    summary: str
+    weekly_hours_assumed: float | None
+    phases: list[PlanPhase]
+    risks: list[str]
+
+
+PLAN_SYSTEM = """You are an expert planner. You create a complete, realistic, executable plan for one goal in a personal goal tracker.
+Structure: phases (milestones, in order) -> tasks -> optional subtasks.
+Rules:
+- 3 to 7 phases. Each phase is a meaningful milestone with a clear outcome; its description says what "done" looks like.
+- Keep every description to one short sentence.
+- 2 to 7 tasks per phase. Each task title is a specific, verifiable action starting with a verb (no numbering, no dates in titles).
+- Subtasks only where a task clearly needs 2 to 5 concrete steps; otherwise an empty list. Never more than 5.
+- Do not repeat anything listed as already existing.
+- node_type: one lowercase word (task, research, practice, milestone, habit, review ...).
+- priority: 1 (low) to 5 (high); reserve 5 for critical-path work.
+- estimated_days: realistic effort in working days for this person, using their weekly hours; null if unknowable.
+- Dates: ISO YYYY-MM-DD, never before the start date. Schedule phases sequentially with realistic durations that fit the weekly hours.
+  If there is a deadline, every date must be on or before it; if the work cannot fit, plan the most valuable scope and say so in risks.
+  If there is no deadline, schedule at a sustainable pace. Task due dates must fall inside their phase.
+- depends_on_previous: true when the phase cannot start before the previous one is finished.
+- Include a final phase or task to review, test, publish or celebrate the result when that fits the goal.
+- summary: two sentences describing the approach and pace. risks: up to 4 short, specific risks with mitigations.
+Match the language and ambition of the goal. Use only the information given; ask nothing."""
+
+
+def _clamp_day(value: str | None, low: str, high: str | None) -> str | None:
+    day = _valid_day(value)
+    if day is None:
+        return None
+    if day < low:
+        day = low
+    if high and day > high:
+        day = high
+    return day
+
+
+def _days(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return round(max(0.0, min(float(value), 3650.0)), 1)
+
+
+def generate_plan(context: dict[str, Any], today: date) -> dict[str, Any]:
+    """Return a validated, schedule-consistent plan proposal (nothing is saved)."""
+    start = _valid_day(context.get("start_date")) or today.isoformat()
+    deadline = _valid_day(context.get("due_date"))
+    if deadline and deadline < start:
+        deadline = None
+    existing = "\n".join(f"- {title}" for title in context.get("existing", [])) or "(none)"
+    hours = context.get("hours_per_week")
+    prompt = (
+        f"{_date_context(today)}\n\n"
+        f"Goal: {context['title']}\n"
+        f"Details: {context.get('description') or '(none)'}\n"
+        + (f"Part of: {context['path']}\n" if context.get("path") else "")
+        + f"Start date: {start}\n"
+        f"Deadline: {deadline or 'none'}\n"
+        f"Time available: {f'{hours:g} hours per week' if hours else 'not stated; assume a sustainable part-time pace'}\n"
+        f"Already existing under this goal:\n{existing}\n"
+        + (f"\nPlanner guidance from the user: {context['guidance']}\n" if context.get("guidance") else "")
+    )
+    # Claude plans at high effort; Groq's fast models do better at medium inside the free-tier token budget.
+    plan = _call(ProjectPlan, PLAN_SYSTEM, prompt, effort="high", max_tokens=20000, groq_effort="medium")
+
+    existing_titles = {title.strip().lower() for title in context.get("existing", [])}
+    seen: set[str] = set(existing_titles)
+
+    def fresh(title: str) -> str | None:
+        title = title.strip()[:300]
+        key = title.lower()
+        if not title or key in seen:
+            return None
+        seen.add(key)
+        return title
+
+    phases = []
+    previous_due = start
+    for phase in plan.phases[:8]:
+        title = fresh(phase.title)
+        if title is None:
+            continue
+        phase_start = _clamp_day(phase.start_date, start, deadline) or previous_due
+        phase_due = _clamp_day(phase.due_date, phase_start, deadline)
+        tasks = []
+        for task in phase.tasks[:8]:
+            task_title = fresh(task.title)
+            if task_title is None:
+                continue
+            subtasks = []
+            for sub in task.subtasks[:6]:
+                sub_title = sub.title.strip()[:300]
+                if sub_title and sub_title.lower() not in {item["title"].lower() for item in subtasks}:
+                    subtasks.append({"title": sub_title, "estimated_days": _days(sub.estimated_days)})
+            tasks.append({
+                "title": task_title,
+                "description": task.description.strip()[:5000],
+                "node_type": (task.node_type.strip().lower() or "task")[:80],
+                "priority": min(5, max(1, int(task.priority))),
+                "estimated_days": _days(task.estimated_days),
+                "due_date": _clamp_day(task.due_date, phase_start, phase_due or deadline),
+                "subtasks": subtasks,
+            })
+        if not tasks:
+            continue
+        phases.append({
+            "title": title,
+            "description": phase.description.strip()[:5000],
+            "start_date": phase_start,
+            "due_date": phase_due,
+            "depends_on_previous": bool(phase.depends_on_previous) and bool(phases),
+            "tasks": tasks,
+        })
+        previous_due = phase_due or phase_start
+    if not phases:
+        raise AIError(502, "The AI returned an empty plan; try again or add more detail")
+    return {
+        "summary": plan.summary.strip(),
+        "weekly_hours_assumed": plan.weekly_hours_assumed,
+        "risks": [risk.strip() for risk in plan.risks if risk.strip()][:4],
+        "start_date": start,
+        "due_date": deadline,
+        "phases": phases,
     }

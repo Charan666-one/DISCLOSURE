@@ -99,6 +99,7 @@
           <label class="project-select-label" for="project-select">PROJECT</label>
           <select id="project-select" aria-label="Choose a project"></select>
           <button id="new-project" class="button button-quiet">＋ New project</button>
+          <button id="plan-project" class="button button-ai" type="button" title="Describe a goal and let AI build the whole plan">✦ Plan with AI</button>
           <span id="project-summary" class="project-summary"></span>
           <form id="quick-add-form" class="quick-add" autocomplete="off">
             <span class="quick-add-icon" aria-hidden="true">✦</span>
@@ -113,6 +114,7 @@
               <button id="aggregation-toggle" class="text-button" title="Switch progress calculation" aria-pressed="false">Equal weight <span>⌄</span></button>
             </div>
             <div class="map-toolbar">
+              <div class="view-switch" role="group" aria-label="Project view"><button id="view-map" class="map-tool-button" type="button" aria-pressed="true">Map</button><button id="view-checklist" class="map-tool-button" type="button" aria-pressed="false" title="Tick blocks off in a list (L)">☑ Checklist</button></div>
               <label class="search-box"><span aria-hidden="true">⌕</span><input id="map-search" type="search" placeholder="Find a block in this project" aria-label="Search progress blocks"><kbd>/</kbd></label>
               <button id="add-block" class="button button-dark" disabled>＋ Add block</button>
               <button id="expand-all" class="map-tool-button" title="Expand every branch" aria-label="Expand all">Expand all</button>
@@ -130,7 +132,7 @@
               <div id="map-empty" class="map-empty hidden">
                 <span class="empty-icon">✳</span><h3>No project selected yet.</h3>
                 <p>Create a project to start mapping its progress.</p>
-                <button id="empty-new-project" class="button button-dark">＋ Create a project</button>
+                <div class="empty-actions"><button id="empty-new-project" class="button button-dark">＋ Create a project</button><button id="empty-plan-project" class="button button-ai" type="button">✦ Plan one with AI</button></div>
               </div>
               <div id="search-empty" class="map-empty search-empty hidden" role="status">
                 <h3>No matching blocks</h3><p>Try another search.</p>
@@ -139,6 +141,25 @@
                 <button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-level">100%</span><button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit-map" aria-label="Fit map to view">Fit</button>
               </div>
             </div>
+            <section id="checklist-view" class="checklist-view hidden" aria-label="Project checklist">
+              <div class="checklist-header">
+                <label class="checklist-select-all"><input type="checkbox" id="checklist-select-all" aria-label="Select all visible blocks"> All</label>
+                <div class="checklist-filter" role="group" aria-label="Filter">
+                  <button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="open" aria-pressed="false">Open</button><button type="button" data-filter="done" aria-pressed="false">Done</button>
+                </div>
+                <span id="checklist-count" class="checklist-count"></span>
+              </div>
+              <div id="checklist-bulk" class="checklist-bulk hidden" role="toolbar" aria-label="Bulk actions">
+                <span id="checklist-selected-count"></span>
+                <button type="button" class="bulk-action" data-status="completed">✓ Complete</button>
+                <button type="button" class="bulk-action" data-status="in_progress">▶ In progress</button>
+                <button type="button" class="bulk-action" data-status="not_started">○ Not started</button>
+                <button type="button" class="bulk-action" data-status="blocked">⛔ Blocked</button>
+                <button type="button" class="bulk-action" data-status="paused">❚❚ Paused</button>
+                <button type="button" id="checklist-clear" class="text-button">Clear</button>
+              </div>
+              <ul id="checklist" class="checklist"></ul>
+            </section>
             <p class="tree-hint"><span class="hint-icon">↳</span> Drag a block onto another to make it a child, or drag it across its level to reorder siblings. Drag the background to pan. Press <kbd>?</kbd> for keyboard shortcuts.</p>
           </div>
           <aside id="detail-panel" class="detail-panel" aria-live="polite">
@@ -189,10 +210,29 @@
     <dialog id="breakdown-dialog" class="wide-dialog" aria-labelledby="breakdown-title">
       <form id="breakdown-form" method="dialog">
         <div class="dialog-header"><div><p class="eyebrow" id="breakdown-eyebrow">✦ AI BREAKDOWN</p><h2 id="breakdown-title">Break this goal down</h2></div><button type="button" class="icon-button" id="close-breakdown" aria-label="Close">×</button></div>
-        <p class="dialog-help">The AI proposes sub-blocks from this block's title, description and existing children. Nothing is saved until you choose. Notes are never sent.</p>
+        <p class="dialog-help">The AI proposes the next level of sub-blocks from this block's title, description and existing children. Nothing is saved until you choose. Notes are never sent. Want every phase, task and step at once? <button type="button" class="link-button" id="breakdown-to-plan">✦ Plan it fully</button></p>
         <label class="field-label">Guidance <span class="label-note">optional</span><input name="guidance" maxlength="1000" placeholder="e.g. I'm a beginner, I have 5 hours a week"></label>
         <div id="breakdown-result" class="breakdown-result"></div>
         <div class="dialog-actions"><button type="button" class="button button-quiet" id="generate-breakdown">Generate proposal</button><button type="submit" class="button button-dark" id="accept-breakdown" disabled>Add selected</button></div>
+      </form>
+    </dialog>
+    <dialog id="plan-dialog" class="wide-dialog plan-dialog" aria-labelledby="plan-title">
+      <form id="plan-form" autocomplete="off">
+        <div class="dialog-header"><div><p class="eyebrow" id="plan-eyebrow">✦ AI PROJECT PLANNER</p><h2 id="plan-title">Plan a new project</h2></div><button type="button" class="icon-button" id="close-plan" aria-label="Close">×</button></div>
+        <div id="plan-setup">
+          <p class="dialog-help">Describe the goal. The AI builds phases, tasks, steps, dates, priorities, estimates and phase dependencies. You review and edit everything before anything is saved.</p>
+          <label class="field-label" id="plan-goal-field">Goal<input name="title" maxlength="300" placeholder="e.g. Run a half marathon in under 2 hours"></label>
+          <label class="field-label">Details <span class="label-note">your starting point, constraints, what success looks like</span><textarea name="description" rows="3" maxlength="5000" placeholder="e.g. I can run 5 km now. Weekday evenings only."></textarea></label>
+          <div class="field-row"><label class="field-label">Start<input type="date" name="start_date"></label><label class="field-label">Deadline <span class="label-note">optional</span><input type="date" name="due_date"></label></div>
+          <div class="field-row"><label class="field-label">Hours per week<input type="number" name="hours_per_week" min="1" max="168" step="1" placeholder="e.g. 6"></label><label class="field-label">Guidance <span class="label-note">optional</span><input name="guidance" maxlength="2000" placeholder="e.g. prefer free resources, keep it small"></label></div>
+        </div>
+        <div id="plan-preview" class="plan-preview hidden"></div>
+        <p id="plan-status" class="ai-status" aria-live="polite"></p>
+        <div class="dialog-actions">
+          <button type="button" class="button button-quiet hidden" id="plan-back">← Edit request</button>
+          <button type="button" class="button button-ai" id="plan-generate">✦ Generate plan</button>
+          <button type="submit" class="button button-dark hidden" id="plan-apply">Create</button>
+        </div>
       </form>
     </dialog>
     <dialog id="review-dialog" class="wide-dialog" aria-labelledby="review-title">
@@ -243,6 +283,8 @@
         <dt><kbd>Ctrl Z</kbd></dt><dd>Undo the last change (including deletes)</dd>
         <dt><kbd>Q</kbd></dt><dd>Quick add in plain language</dd>
         <dt><kbd>B</kbd></dt><dd>Break the selected block down with AI</dd>
+        <dt><kbd>L</kbd></dt><dd>Switch between the map and the checklist</dd>
+        <dt><kbd>X</kbd> / <kbd>Space</kbd></dt><dd>In the checklist: tick the focused block done or undone</dd>
         <dt><kbd>?</kbd></dt><dd>Show this help</dd>
       </dl>
     </dialog>

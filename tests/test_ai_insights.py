@@ -421,9 +421,10 @@ def test_quick_add_with_groq(client, fake_groq):
 def test_groq_errors_and_bad_output(client, fake_groq):
     goal = create_node(client, "Goal")
     url = f"/api/ai/nodes/{goal['id']}/breakdown"
-    fake_groq(content='{"summary": "x"}')
+    completions = fake_groq(content='{"summary": "x"}')
     response = client.post(url, json={})
     assert response.status_code == 502 and "wrong format" in response.json()["detail"]
+    assert len(completions.calls) == 2  # one automatic retry, then a clear error
     fake_groq(content='{"summary": "x", "blocks": []', finish_reason="length")
     assert "incomplete" in client.post(url, json={}).json()["detail"]
     fake_groq(error=groq_error(groq.AuthenticationError, 401))
@@ -433,6 +434,67 @@ def test_groq_errors_and_bad_output(client, fake_groq):
     assert client.post(url, json={}).status_code == 429
     body = client.post("/api/assist/parse", json={"text": "Pay rent tomorrow"}).json()
     assert body["source"] == "rules" and "Groq is rate limited" in body["notice"]
+
+
+class FlakyCompletions:
+    """Fails once with Groq's schema-validation error, then answers."""
+
+    def __init__(self, content, code="json_validate_failed"):
+        self.content, self.code, self.calls = content, code, []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if len(self.calls) == 1:
+            request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+            body = {"error": {"message": "Failed to generate JSON", "code": self.code, "failed_generation": "secret"}}
+            raise groq.BadRequestError("error", response=httpx.Response(400, request=request), body=body)
+        message = SimpleNamespace(content=self.content)
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=message)])
+
+
+def test_groq_schema_slip_is_retried_once(client, fake_groq, monkeypatch):
+    goal = create_node(client, "Goal")
+    answer = json.dumps({"summary": "", "blocks": [{"title": "Step one", "description": "", "node_type": "task",
+                                                    "priority": 3, "estimated_days": None}]})
+    flaky = FlakyCompletions(answer)
+    monkeypatch.setattr(ai, "get_groq_client", lambda *args: SimpleNamespace(chat=SimpleNamespace(completions=flaky)))
+    response = client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={})
+    assert response.status_code == 200 and response.json()["blocks"][0]["title"] == "Step one"
+    assert len(flaky.calls) == 2
+
+    other = FlakyCompletions(answer, code="model_decommissioned")
+    monkeypatch.setattr(ai, "get_groq_client", lambda *args: SimpleNamespace(chat=SimpleNamespace(completions=other)))
+    response = client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={})
+    assert response.status_code == 502 and len(other.calls) == 1  # only schema slips are retried
+
+
+def test_groq_oversized_request_is_retried_smaller(client, fake_groq, monkeypatch):
+    goal = create_node(client, "Goal")
+    answer = json.dumps({"summary": "", "blocks": [{"title": "Step one", "description": "", "node_type": "task",
+                                                    "priority": 3, "estimated_days": None}]})
+
+    class TooLarge:
+        def __init__(self, fail_times):
+            self.fail_times, self.calls = fail_times, []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) <= self.fail_times:
+                raise groq_error(groq.APIStatusError, 413)
+            message = SimpleNamespace(content=answer)
+            return SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=message)])
+
+    monkeypatch.setattr(ai, "GROQ_RETRY_PAUSE_SECONDS", 0)
+    once = TooLarge(1)
+    monkeypatch.setattr(ai, "get_groq_client", lambda *args: SimpleNamespace(chat=SimpleNamespace(completions=once)))
+    assert client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={}).status_code == 200
+    assert [call["max_completion_tokens"] for call in once.calls] == [8000, 6000]
+
+    always = TooLarge(5)
+    monkeypatch.setattr(ai, "get_groq_client", lambda *args: SimpleNamespace(chat=SimpleNamespace(completions=always)))
+    response = client.post(f"/api/ai/nodes/{goal['id']}/breakdown", json={})
+    assert response.status_code == 429 and "per minute" in response.json()["detail"]
+    assert len(always.calls) == 2
 
 
 def test_breakdown_with_groq(client, fake_groq):
@@ -535,3 +597,95 @@ def test_ai_settings_require_sign_in(client, no_ai_env):
     client.post("/api/auth/logout")
     assert client.get("/api/settings/ai").status_code == 401
     assert client.put("/api/settings/ai", json={"provider": "off"}).status_code in {401, 403}
+
+
+# ------------------------------------------------------------ AI project planner
+def plan_task(title, **values):
+    return {"title": title, "description": "", "node_type": "task", "priority": 3, "estimated_days": 2,
+            "due_date": None, "subtasks": [], **values}
+
+
+def plan_phase(title, tasks, **values):
+    return {"title": title, "description": "Outcome.", "start_date": None, "due_date": None,
+            "depends_on_previous": True, "tasks": tasks, **values}
+
+
+def test_ai_plan_is_validated_and_kept_inside_the_schedule(client, fake_groq):
+    completions = fake_groq(content=json.dumps({
+        "summary": "Build up gradually.", "weekly_hours_assumed": 5, "risks": ["Injury", " ", "Travel"],
+        "phases": [
+            plan_phase("Base fitness", [
+                plan_task("Run three times a week", priority=9, estimated_days=-4, due_date="2026-01-01",
+                          subtasks=[{"title": "Buy shoes", "estimated_days": 0.5}, {"title": "buy shoes", "estimated_days": 1}]),
+                plan_task("Run three times a week"),  # duplicate title is dropped
+            ], start_date="2026-12-01", due_date="2027-02-15"),
+            plan_phase("Long runs", [plan_task("Run 15 km", due_date="2028-01-01")],
+                       start_date="2027-02-16", due_date="2028-05-01"),
+            plan_phase("Empty phase", []),  # phases without tasks are dropped
+            plan_phase("Existing thing", [plan_task("Something")]),  # already exists
+        ],
+    }))
+    response = client.post("/api/ai/plan", json={
+        "title": "Half marathon", "description": "I run 5 km now.", "start_date": "2027-01-01",
+        "due_date": "2027-04-30", "hours_per_week": 6, "guidance": "no gym", "today": "2026-12-19",
+    })
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    assert plan["start_date"] == "2027-01-01" and plan["due_date"] == "2027-04-30"
+    assert plan["risks"] == ["Injury", "Travel"]
+    assert [phase["title"] for phase in plan["phases"]] == ["Base fitness", "Long runs", "Existing thing"]
+    first, second = plan["phases"][:2]
+    assert first["start_date"] == "2027-01-01" and first["due_date"] == "2027-02-15"
+    assert first["depends_on_previous"] is False  # nothing comes before the first phase
+    task = first["tasks"][0]
+    assert len(first["tasks"]) == 1
+    assert task["priority"] == 5 and task["estimated_days"] == 0 and task["due_date"] == "2027-01-01"
+    assert [sub["title"] for sub in task["subtasks"]] == ["Buy shoes"]
+    assert second["due_date"] == "2027-04-30" and second["tasks"][0]["due_date"] == "2027-04-30"
+    assert second["depends_on_previous"] is True
+
+    call = completions.calls[0]
+    assert call["reasoning_effort"] == "medium"  # Groq plans at medium effort inside the free-tier budget
+    assert call["max_completion_tokens"] == ai.GROQ_MAX_COMPLETION_TOKENS
+    prompt = call["messages"][1]["content"]
+    assert "Half marathon" in prompt and "6 hours per week" in prompt and "no gym" in prompt
+
+
+def test_ai_plan_for_existing_block_skips_existing_children(client, fake_groq):
+    goal = create_node(client, "Write a novel", due_date="2027-06-30", description="Fantasy, 80k words")
+    create_node(client, "Outline the plot", parent_id=goal["id"])
+    completions = fake_groq(content=json.dumps({"summary": "", "weekly_hours_assumed": None, "risks": [], "phases": [
+        plan_phase("Outline the plot", [plan_task("Pick a theme")]),
+        plan_phase("Drafting", [plan_task("Outline the plot"), plan_task("Write chapter one")]),
+    ]}))
+    plan = client.post("/api/ai/plan", json={"node_id": goal["id"], "today": "2026-12-19"}).json()
+    assert [phase["title"] for phase in plan["phases"]] == ["Drafting"]
+    assert [task["title"] for task in plan["phases"][0]["tasks"]] == ["Write chapter one"]
+    assert plan["due_date"] == "2027-06-30"
+    prompt = completions.calls[0]["messages"][1]["content"]
+    assert "Write a novel" in prompt and "Fantasy, 80k words" in prompt and "- Outline the plot" in prompt
+
+
+def test_ai_plan_errors(client, fake_groq, monkeypatch):
+    fake_groq(content=json.dumps({"summary": "", "weekly_hours_assumed": None, "risks": [], "phases": []}))
+    assert client.post("/api/ai/plan", json={"title": ""}).status_code == 422
+    empty = client.post("/api/ai/plan", json={"title": "Something"})
+    assert empty.status_code == 502 and "empty plan" in empty.json()["detail"]
+    assert client.post("/api/ai/plan", json={"node_id": "missing"}).status_code == 404
+    assert client.post("/api/ai/plan", json={"title": "x", "today": "tomorrow"}).status_code == 422
+    monkeypatch.setenv("DISCLOSURE_AI", "off")
+    assert client.post("/api/ai/plan", json={"title": "Something"}).status_code == 503
+
+
+def test_ai_plan_with_claude_uses_structured_output(client, fake_claude):
+    plan = ai.ProjectPlan(summary="Plan.", weekly_hours_assumed=4, risks=[], phases=[
+        ai.PlanPhase(title="Start", description="", start_date=None, due_date=None, depends_on_previous=False,
+                     tasks=[ai.PlanTask(**plan_task("Do the first thing"))]),
+    ])
+    messages = fake_claude(result=plan)
+    result = client.post("/api/ai/plan", json={"title": "Small goal", "today": "2026-12-19"}).json()
+    assert result["phases"][0]["tasks"][0]["title"] == "Do the first thing"
+    assert result["start_date"] == "2026-12-19"
+    call = messages.calls[0]
+    assert call["output_format"] is ai.ProjectPlan
+    assert call["max_tokens"] <= 20000

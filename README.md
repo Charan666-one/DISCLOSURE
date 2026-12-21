@@ -7,7 +7,14 @@ A private, local-first goal and progress tracker. The tracker is the source of t
 ## Daily use at a glance
 
 - **Today's focus:** the panel at the top collects *overdue*, *due in the next 7 days*, *in motion* and *blocked* blocks across every project. Click any item to jump straight to it on its map. The header shows projects, blocks in motion, blocks completed this week, and your current day streak (consecutive days with any recorded activity).
-- **Keyboard first:** press <kbd>?</kbd> in the app for the full list. Highlights: <kbd>/</kbd> search, <kbd>N</kbd> add child, <kbd>S</kbd> add sibling, <kbd>E</kbd> edit, <kbd>C</kbd> complete/reopen, arrow keys move around the tree, <kbd>[</kbd>/<kbd>]</kbd> switch project, <kbd>Del</kbd> delete, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.
+- **Keyboard first:** press <kbd>?</kbd> in the app for the full list. Highlights: <kbd>/</kbd> search, <kbd>N</kbd> add child, <kbd>S</kbd> add sibling, <kbd>E</kbd> edit, <kbd>C</kbd> complete/reopen, <kbd>L</kbd> map/checklist, arrow keys move around the tree, <kbd>[</kbd>/<kbd>]</kbd> switch project, <kbd>Del</kbd> delete, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.
+- **Marking progress, fast:**
+  - **Tick on the map:** every card has a ✓ circle. Click it to complete the block, or click again to reopen it.
+  - **Checklist view:** press <kbd>L</kbd> or click **☑ Checklist** to see the whole project as an indented to-do list with a done circle, status dropdown, progress and due date on every row. <kbd>↑</kbd>/<kbd>↓</kbd> move between rows and <kbd>X</kbd> or <kbd>Space</kbd> ticks the focused one. Filter by *All*, *Open* or *Done*.
+  - **Bulk marking:** tick the boxes on the left (or *All*) and mark every selected block *Complete*, *In progress*, *Not started*, *Blocked* or *Paused* at once.
+  - **Finish a whole branch:** completing a block that still has open sub-blocks asks whether to complete them too.
+  - **Detail panel:** one-click status buttons, plus 0/25/50/75/100% progress buttons next to the slider.
+  - **Undo:** every marking action, single or bulk, is undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
 - **Nothing is lost by accident:** deleting a block or project moves it to **More → Recently deleted** for 30 days, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> restores it with its original IDs, children, dependencies and history.
 - **Own your data:** **More → Export data** downloads a JSON file of all projects, dependencies and history. **More → Import data** loads an export as new project copies, which is useful for moving between your local and hosted instances or for templates.
 - **Automatic backups:** a verified SQLite backup is taken at startup and every 24 hours, keeping the newest 14 (both configurable).
@@ -41,6 +48,7 @@ Both use strict structured outputs, so replies always match a JSON schema and re
 |---|---|---|
 | **Smart quick add** | Toolbar (<kbd>Q</kbd>) | One sentence such as “finish chapter 3 of the ML course by next friday, important” becomes a prefilled block, placed under the most fitting existing block. You review it in the normal dialog before saving. Falls back to the offline parser if the AI provider is unavailable. |
 | **AI breakdown** | Detail panel “✦ Break down” (<kbd>B</kbd>) | Proposes 3–8 concrete sub-blocks with estimates, avoiding duplicates of existing children. Edit titles, untick what you don't want, then add the rest in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). |
+| **AI project planner** | “✦ Plan with AI” next to *New project*, or “✦ Plan it fully” in the breakdown dialog | Describe a goal, your starting point, a deadline and the hours you have per week. The AI builds the entire plan: 3–7 phases (milestones) with dates that fit your deadline, 2–7 tasks each with priority, estimate and due date, optional sub-steps, phase-to-phase dependencies, and the main risks. You can rename anything, untick phases, tasks or steps, or leave out all sub-steps, then create it all in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). It can plan a new project or fill in an existing block, skipping what is already there. |
 | **Weekly review** | Insights panel “✦ Weekly review” | A short coaching review from your week's facts: wins, what's stuck, 2–4 focus items picked only from your actual blocks (clickable), one piece of advice and a reflection question. |
 
 **Turning AI on, the easy way:** open **More → ✦ AI settings** in the app, paste a Groq key (console.groq.com) or an Anthropic key (console.anthropic.com), and press **Save and test**. You can switch provider (Automatic, Groq, Claude, Off), set a model, and replace or remove keys there at any time. Keys are encrypted in the database with a key derived from `SESSION_SECRET`, are never sent back to the browser (only the last 4 characters are shown) and are excluded from exports. If `SESSION_SECRET` ever changes, the app asks you to enter saved keys again.
@@ -50,6 +58,8 @@ Both use strict structured outputs, so replies always match a JSON schema and re
 If both providers have keys, Automatic uses Claude; choose Groq in AI settings (or set `DISCLOSURE_AI_PROVIDER=groq`) to prefer Groq. Without a key, AI buttons are disabled with an explanation and everything else works. `DISCLOSURE_AI=off` on the server turns AI off even with a key (it overrides the in-app setting), and `DISCLOSURE_AI_MODEL` changes the model (a Claude model ID is ignored while Groq is active, and the other way round). Claude requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
 
 **Privacy and cost:** only what a feature needs is sent: block titles, descriptions, statuses, dates and paths (and, for the weekly review, a summary of the week's activity). **Notes are never sent.** Each action is one API request billed to your Groq or Anthropic account; the weekly review and breakdown are the largest, and quick add uses low effort to stay cheap and fast.
+
+**Groq free tier:** a free Groq key allows about 8,000 tokens per minute, and one full plan uses roughly 5,000. The app keeps each Groq request inside that budget, and it retries automatically if Groq refuses a request as too large or returns malformed output. If you generate several plans back to back, Groq may ask you to wait a minute; the app shows that message instead of failing silently. A typical plan takes 5–20 seconds on Groq.
 
 ## Run locally
 
@@ -279,6 +289,9 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `GET /api/ai/status` | Whether AI features are enabled, which provider and model, and why not. |
 | `POST /api/ai/nodes/{id}/breakdown` | The AI proposes sub-blocks for a block. Never saves. |
 | `POST /api/ai/review` | The AI writes a weekly review from computed facts. Never saves. |
+| `POST /api/ai/plan` | The AI drafts a complete plan (phases, tasks, steps, dates, dependencies, risks) for a new goal or an existing block. Dates are clamped to the start date and deadline. Never saves. |
+| `POST /api/plans/apply` | Create a reviewed plan in one transaction, either as a new project (`project`) or under an existing block (`parent_id`). At most 400 blocks. |
+| `POST /api/bulk/status` | Set the status of many blocks at once. With `cascade: true`, completing a block also completes its open sub-blocks. Returns each previous status for undo. |
 | `POST /api/nodes/{id}/children` | Create several children at once in one transaction (used to accept a breakdown). |
 
 Status values are `not_started`, `in_progress`, `blocked`, `completed`, `paused`, and `cancelled`. Invalid values, missing IDs, invalid parent moves, and dependency cycles return explicit HTTP errors.

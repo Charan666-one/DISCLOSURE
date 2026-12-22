@@ -60,12 +60,12 @@ def generate_tree(payload: GenerateTreePayload) -> dict[str, Any]:
             tree = NodeTree.load(connection)
         request["context_path"] = " / ".join(tree.path(payload.parent_id))
         request["existing"] = [tree.rows[node]["title"] for node in tree.subtree_ids(payload.parent_id)[1:]]
-    settings = ai.ai_settings()
     try:
         proposal = ai.generate_tree(request, current)
     except ai.AIError as exc:
         raise _failure(exc) from exc
-    proposal["provider"] = settings["label"]
+    proposal["provider"] = ai.served()["label"]
+    proposal["notice"] = ai.served()["notice"]
     proposal["parent_id"] = payload.parent_id
     return proposal
 
@@ -187,8 +187,8 @@ def quick_task(payload: QuickTaskPayload) -> dict[str, Any]:
         draft = _rules_task(payload.text, current, tree, project_id, selected)
     response = {
         "source": source,
-        "provider": settings["label"] if source == "ai" else None,
-        "notice": notice,
+        "provider": ai.served()["label"] if source == "ai" else None,
+        "notice": notice or (ai.served()["notice"] if source == "ai" else None),
         "draft": draft,
         "needs_clarification": draft["placement"] == "ambiguous",
         "question": draft["question"],
@@ -258,7 +258,8 @@ def assist(node_id: str, payload: AssistPayload) -> dict[str, Any]:
         raise _failure(exc) from exc
     titles = {item: tree.rows[item]["title"] for item in context["ids"]}
     result["titles"] = titles
-    result["provider"] = ai.ai_settings()["label"]
+    result["provider"] = ai.served()["label"]
+    result["notice"] = ai.served()["notice"]
     return result
 
 

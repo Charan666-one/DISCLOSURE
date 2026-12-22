@@ -16,6 +16,7 @@ Design rules (see README "AI and machine learning"):
 
 from __future__ import annotations
 
+import contextvars
 import importlib.util
 import logging
 import os
@@ -152,6 +153,12 @@ def ai_settings() -> dict[str, Any]:
         reason = f"Add a {info['label']} API key in More → AI settings"
     else:
         reason = "Add a Groq or Anthropic API key in More → AI settings"
+    # Automatic mode: Claude answers first; if it fails (outage, rate limit, rejected key) and a Groq key
+    # is configured, Groq takes over for that request. An explicit provider choice gets no backup.
+    backup = None
+    if enabled and choice not in PROVIDERS and provider == "anthropic" and _has_credential("groq", stored) \
+            and importlib.util.find_spec(PROVIDERS["groq"]["package"]) is not None:
+        backup = "groq"
     return {
         "enabled": enabled,
         "provider": provider,
@@ -159,7 +166,24 @@ def ai_settings() -> dict[str, Any]:
         "model": _model_for(provider, stored),
         "api_key": _api_key(provider, stored),  # None: let the SDK read its environment variable
         "reason": reason,
+        "backup": backup,
+        "backup_label": PROVIDERS[backup]["label"] if backup else None,
+        "backup_model": _model_for(backup, stored) if backup else None,
+        "backup_api_key": _api_key(backup, stored) if backup else None,
     }
+
+
+# Which provider answered the current request, and why, when a backup stepped in.
+_served: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar("disclosure_ai_served", default=None)
+BACKUP_STATUSES = {429, 502, 503}  # failures of the provider itself, not of the request
+
+
+def served() -> dict[str, str | None]:
+    """The provider that produced the last answer in this request: label and an optional notice."""
+    current = _served.get()
+    if current:
+        return current
+    return {"label": ai_settings()["label"], "notice": None}
 
 
 @lru_cache(maxsize=4)
@@ -195,9 +219,22 @@ def _call(
     settings = ai_settings()
     if not settings["enabled"]:
         raise AIError(503, settings["reason"])
+    _served.set({"label": settings["label"], "notice": None})
     if settings["provider"] == "groq":
         return _call_groq(output_type, system, prompt, groq_effort or effort, settings["model"], settings["api_key"], max_tokens)
-    return _call_anthropic(output_type, system, prompt, effort, settings["model"], settings["api_key"], max_tokens)
+    try:
+        return _call_anthropic(output_type, system, prompt, effort, settings["model"], settings["api_key"], max_tokens)
+    except AIError as exc:
+        if not settings["backup"] or exc.status_code not in BACKUP_STATUSES:
+            raise
+        logger.warning("Claude failed; using the backup provider", extra={"status": exc.status_code})
+        _served.set({"label": settings["backup_label"], "notice": f"{exc.detail}. {settings['backup_label']} answered instead."})
+        try:
+            return _call_groq(output_type, system, prompt, groq_effort or effort, settings["backup_model"],
+                              settings["backup_api_key"], max_tokens)
+        except AIError as backup_exc:
+            raise AIError(backup_exc.status_code,
+                          f"{exc.detail}, and the backup ({settings['backup_label']}) failed too: {backup_exc.detail}") from backup_exc
 
 
 def _call_anthropic(

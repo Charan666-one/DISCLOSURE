@@ -4,28 +4,77 @@ import {
   $, $$, STATUS_NAMES, TYPE_NAMES, currentProject, emit, escapeHtml, hours, localToday, node, on, projects, pushUndo,
   request, savePref, shortDate, state, toast, tzOffset,
 } from "./core.js";
+import { outlineStats, parseOutline } from "./outline.mjs";
 
 const TYPES = ["phase", "milestone", "task", "subtask"];
 
 // ================================================================ generate tree
-const generator = { proposal: null, request: null, busy: false };
+const generator = { proposal: null, request: null, busy: false, mode: "ai" };
 
-export function openGenerate({ parentId = null } = {}) {
+export function openGenerate({ parentId = null, mode = null } = {}) {
   const dialog = $("#generate-dialog");
   const form = $("#generate-form");
   generator.proposal = null;
+  generator.request = null;
   generator.parentId = parentId;
   form.reset();
   form.elements.start_date.value = localToday();
   const parent = parentId ? node(parentId) : null;
-  $("#generate-heading").textContent = parent ? `Plan “${parent.title}” with AI` : "Generate a project with AI";
   $("#generate-title-field").classList.toggle("hidden", Boolean(parent));
   if (parent) form.elements.description.value = parent.description || parent.title;
   showGenerateStep("form");
-  $("#generate-provider").textContent = state.ai.enabled ? `Uses ${state.ai.label}. Nothing is saved until you approve the preview.` : `AI is off: ${state.ai.reason}`;
-  form.querySelector("button[type=submit]").disabled = !state.ai.enabled;
+  // AI is the default when it is available; the outline is always there as the manual path.
   dialog.showModal();
-  form.elements.description.focus();
+  setGenerateMode(mode || (state.ai.enabled ? "ai" : "outline"));
+}
+
+function setGenerateMode(mode) {
+  const form = $("#generate-form");
+  const parent = generator.parentId ? node(generator.parentId) : null;
+  generator.mode = mode === "ai" && state.ai.enabled ? "ai" : "outline";
+  const ai = generator.mode === "ai";
+  $$(".gen-modes [data-gen-mode]").forEach((button) => {
+    const on = button.dataset.genMode === generator.mode;
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-selected", String(on));
+  });
+  const aiTab = $('.gen-modes [data-gen-mode="ai"]');
+  aiTab.disabled = !state.ai.enabled;
+  aiTab.title = state.ai.enabled ? `${state.ai.label} · ${state.ai.model}` : `AI is off: ${state.ai.reason}`;
+  $$(".gen-ai-only", form).forEach((element) => element.classList.toggle("hidden", !ai));
+  $$(".gen-outline-only", form).forEach((element) => element.classList.toggle("hidden", ai));
+  const off = $("#generate-ai-off");
+  off.classList.toggle("hidden", state.ai.enabled);
+  off.textContent = state.ai.enabled ? "" : `AI is unavailable (${state.ai.reason}). Write the plan as an outline instead; it gets the same preview and one-step save.`;
+  $("#generate-heading").textContent = parent
+    ? (ai ? `Plan “${parent.title}” with AI` : `Add an outline under “${parent.title}”`)
+    : (ai ? "Generate a project with AI" : "Build a project from an outline");
+  const submit = $("#generate-submit");
+  submit.textContent = ai ? "✦ Generate tree" : "Preview tree";
+  submit.classList.toggle("ai", ai);
+  submit.classList.toggle("primary", !ai);
+  $("#generate-provider").textContent = ai
+    ? `Uses ${state.ai.label}${state.ai.backup ? `, with ${state.ai.backup} as backup` : ""}. Nothing is saved until you approve the preview.`
+    : "No AI involved. Nothing is saved until you approve the preview.";
+  (ai ? form.elements.description : form.elements.outline).focus();
+}
+
+function previewOutline() {
+  const form = $("#generate-form");
+  const { nodes, warnings } = parseOutline(form.elements.outline.value);
+  if (!nodes.length) { toast("Write at least one line in the outline"); return; }
+  const title = form.elements.title.value.trim();
+  if (!generator.parentId && !title) { toast("Give the project a name"); form.elements.title.focus(); return; }
+  const start = form.elements.start_date.value || null;
+  const due = form.elements.due_date.value || null;
+  if (start && due && start > due) { toast("The deadline is before the start date"); return; }
+  generator.proposal = {
+    project: { title, overview: "", objectives: [], risks: [] },
+    nodes, stats: outlineStats(nodes), warnings, start_date: start, due_date: due,
+    provider: null, source: "manual", parent_id: generator.parentId,
+  };
+  renderPreview();
+  showGenerateStep("preview");
 }
 
 function showGenerateStep(step) {
@@ -47,7 +96,7 @@ async function runGenerate(feedback = null) {
     today: localToday(),
     tz_offset: tzOffset(),
   };
-  if (!body.description || body.description.length < 10) { toast("Describe the project in at least a sentence"); return; }
+  if (!body.description || body.description.length < 10) { toast("Describe the project in at least a sentence"); form.elements.description.focus(); return; }
   generator.request = { ...body, feedback: null };
   showGenerateStep("wait");
   $("#generate-wait-text").textContent = `✦ ${state.ai.label} is designing the execution tree… this can take 10–30 seconds.`;
@@ -58,7 +107,11 @@ async function runGenerate(feedback = null) {
     showGenerateStep("preview");
   } catch (error) {
     showGenerateStep(generator.proposal ? "preview" : "form");
-    toast(error.message);
+    if (generator.proposal) { toast(error.message); return; }
+    // The AI could not answer: keep what was typed and offer the manual path right there.
+    const off = $("#generate-ai-off");
+    off.classList.remove("hidden");
+    off.innerHTML = `${escapeHtml(error.message)}. <button type="button" class="text-link" data-gen-switch="outline">Write it as an outline instead</button>`;
   }
 }
 
@@ -91,7 +144,9 @@ function renderPreview() {
     for (let index = item.children.length - 1; index >= 0; index -= 1) stack.push([item.children[index], depth + 1]);
   }
   $("#preview-tree").innerHTML = rows.join("");
-  $("#preview-provider").textContent = `Drafted by ${proposal.provider}. Untick anything you don't want; unticking a block drops its sub-blocks too.`;
+  $("#preview-provider").textContent = `${proposal.source === "manual" ? "From your outline" : `Drafted by ${proposal.provider}`}. Untick anything you don't want; unticking a block drops its sub-blocks too.`;
+  if (proposal.notice) toast(proposal.notice);
+  $(".regenerate-row").classList.toggle("hidden", proposal.source === "manual");
 }
 
 function collectApproved() {
@@ -121,20 +176,20 @@ async function approveTree(button) {
   if (!nodes.length) { toast("Tick at least one block"); return; }
   const proposal = generator.proposal;
   const body = generator.parentId
-    ? { parent_id: generator.parentId, nodes, source: "ai" }
-    : { project: { title: $("#preview-title").value.trim() || proposal.project.title, description: [proposal.project.overview, ...(proposal.project.objectives || []).map((item) => `• ${item}`)].filter(Boolean).join("\n"), start_date: proposal.start_date, due_date: proposal.due_date }, nodes, source: "ai" };
+    ? { parent_id: generator.parentId, nodes, source: proposal.source === "manual" ? "manual" : "ai" }
+    : { project: { title: $("#preview-title").value.trim() || proposal.project.title, description: [proposal.project.overview, ...(proposal.project.objectives || []).map((item) => `• ${item}`)].filter(Boolean).join("\n"), start_date: proposal.start_date, due_date: proposal.due_date }, nodes, source: proposal.source === "manual" ? "manual" : "ai" };
   button.disabled = true;
   try {
     const saved = await request("/trees/apply", { method: "POST", body });
     $("#generate-dialog").close();
     if (generator.parentId) {
-      pushUndo(`AI plan (${saved.count} blocks)`, async () => {
+      pushUndo(`${body.source === "manual" ? "Outline" : "AI plan"} (${saved.count} blocks)`, async () => {
         for (const id of saved.created) await request(`/nodes/${id}`, { method: "DELETE" }).catch(() => {});
         emit("sync-now");
       });
       emit("open-node", { projectId: saved.project_id, nodeId: generator.parentId, sync: true });
     } else {
-      pushUndo(`AI project “${body.project.title}”`, async () => {
+      pushUndo(`${body.source === "manual" ? "Project" : "AI project"} “${body.project.title}”`, async () => {
         await request(`/nodes/${saved.root_id}`, { method: "DELETE" });
         emit("sync-now");
       });
@@ -385,7 +440,16 @@ export function openShortcuts() {
 
 // ================================================================ wiring
 export function install() {
-  $("#generate-form").addEventListener("submit", (event) => { event.preventDefault(); runGenerate(); });
+  $("#generate-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (generator.mode === "outline") previewOutline(); else runGenerate();
+  });
+  $("#generate-form").addEventListener("click", (event) => {
+    const target = event.target.closest("[data-gen-mode], [data-gen-switch]");
+    if (!target) return;
+    if (target.dataset.genSwitch) $("#generate-ai-off").classList.add("hidden");
+    setGenerateMode(target.dataset.genMode || target.dataset.genSwitch);
+  });
   $("#generate-preview").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;

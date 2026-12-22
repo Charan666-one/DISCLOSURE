@@ -4,8 +4,9 @@
 import {
   $, $$, DONE_STATUSES, JOURNAL_KINDS, STATUS_NAMES, STATUS_ORDER, TYPE_NAMES, emit, escapeHtml, hours, isLeaf,
   localToday, node, on, parentId, patchNode, pathOf, pct, projectOf, pushUndo, relativeDue, relativeTime, request,
-  savePref, scheduleSync, shortDate, state, subtree, toast, typeOf, tzOffset,
+  savePref, scheduleSync, shortDate, state, subtree, toast, typeOf, tzOffset, isWaiting, OPEN_STATUSES,
 } from "./core.js";
+import { parseOutline } from "./outline.mjs";
 
 const TABS = ["overview", "dependencies", "activity", "assist"];
 let activeTab = localStorage.getItem("disclosure-panel-tab") || "overview";
@@ -385,13 +386,92 @@ const ASSIST = [
 
 function assistMarkup(item) {
   if (!state.ai.enabled) {
-    return `<div class="banner">✦ AI is off: ${escapeHtml(state.ai.reason || "no provider configured")}.</div><p class="muted">AI Assist works with Groq or Claude. Add a key in AI settings; everything else in DISCLOSURE works without it.</p><button type="button" class="button" data-do="ai-settings">Open AI settings</button>`;
+    return `<div class="banner">✦ AI is off: ${escapeHtml(state.ai.reason || "no provider configured")}. The manual tools below do the same jobs without AI.</div>
+    <button type="button" class="button small" data-do="ai-settings">Open AI settings</button>
+    ${manualMarkup(item, true)}`;
   }
-  return `<p class="muted small">Suggestions from ${escapeHtml(state.ai.label)}. Nothing changes until you apply it.</p>
+  return `<p class="muted small">Suggestions from ${escapeHtml(state.ai.label)}${state.ai.backup ? ` (${escapeHtml(state.ai.backup)} steps in if it is unavailable)` : ""}. Nothing changes until you apply it.</p>
   <label class="field-label" for="assist-guidance">Guidance <span class="muted">optional</span></label>
   <input id="assist-guidance" maxlength="1000" placeholder="e.g. keep it under 2 weeks, use PyTorch">
   <div class="assist-grid">${ASSIST.map(([action, label, hint]) => `<button type="button" class="assist-button" data-assist="${action}"${action === "reorganize" && item.children.length < 2 ? " disabled" : ""}><strong>${label}</strong><span>${hint}</span></button>`).join("")}</div>
-  <div id="assist-result" class="assist-result">${assistResult ? resultMarkup(assistResult) : ""}</div>`;
+  <div id="assist-result" class="assist-result">${assistResult ? resultMarkup(assistResult) : ""}</div>
+  ${manualMarkup(item, false)}`;
+}
+
+// ---------------------------------------------------------------- manual tools (no AI)
+// The same jobs as AI Assist, done by hand or computed from your own data, so nothing depends on AI.
+function manualMarkup(item, open) {
+  const open_ = open ? " open" : "";
+  return `<details class="manual-tools" id="manual-tools"${open_}>
+    <summary>Manual tools <span class="muted small">no AI needed</span></summary>
+    <h4>Add sub-blocks</h4>
+    <textarea id="manual-subtasks" class="mono" rows="4" maxlength="20000" placeholder="One sub-block per line; indent to nest&#10;Collect dataset !high 3h&#10;Clean data&#10;  Remove duplicates"></textarea>
+    <div class="manual-row"><button type="button" class="button small" data-manual="add-subtasks">Add under “${escapeHtml(item.title.length > 40 ? `${item.title.slice(0, 40)}…` : item.title)}”</button><button type="button" class="button small quiet" data-manual="edit-description">Edit description</button></div>
+    <h4>Next actions in this branch</h4>
+    ${manualNextActions(item)}
+    <h4>Blockers and risks</h4>
+    ${manualBlockers(item)}
+    <p class="muted small">To reorganize, drag blocks onto each other in the tree, or use “Move to…” in Overview.</p>
+  </details>`;
+}
+
+function openLeaves(item) {
+  const today = localToday();
+  return subtree(item.id).filter((candidate) => candidate.id !== item.id && OPEN_STATUSES.has(candidate.status)
+    && isLeaf(candidate) && candidate.status !== "blocked" && !isWaiting(candidate.id))
+    .map((candidate) => ({ candidate, overdue: candidate.due_date && candidate.due_date < today }));
+}
+
+function manualNextActions(item) {
+  // Actionable leaf blocks: in progress first, then overdue, then nearest deadline, then priority.
+  const ranked = openLeaves(item).sort((a, b) =>
+    (b.candidate.status === "in_progress") - (a.candidate.status === "in_progress")
+    || b.overdue - a.overdue
+    || (a.candidate.due_date || "9999").localeCompare(b.candidate.due_date || "9999")
+    || (b.candidate.priority || 3) - (a.candidate.priority || 3)).slice(0, 5);
+  if (!ranked.length) return `<p class="muted small">${isLeaf(item) ? "This block has no sub-blocks; it is the next action itself." : "Nothing actionable right now: everything is done, blocked or waiting."}</p>`;
+  return `<ol class="manual-list">${ranked.map(({ candidate, overdue }) => `<li><button type="button" class="child-link" data-select="${escapeHtml(candidate.id)}">${escapeHtml(candidate.title)}</button><small>${candidate.status === "in_progress" ? "in progress" : overdue ? relativeDue(candidate.due_date) : candidate.due_date ? relativeDue(candidate.due_date) : `P${candidate.priority || 3}`}</small><button type="button" class="text-link small" data-plan="${escapeHtml(candidate.id)}">☀ Today</button></li>`).join("")}</ol>`;
+}
+
+function manualBlockers(item) {
+  const today = localToday();
+  const found = [];
+  for (const candidate of subtree(item.id)) {
+    if (!OPEN_STATUSES.has(candidate.status)) continue;
+    if (candidate.status === "blocked") found.push([candidate, "blocked"]);
+    else if (isWaiting(candidate.id)) found.push([candidate, "waiting on a prerequisite"]);
+    else if (candidate.due_date && candidate.due_date < today) found.push([candidate, relativeDue(candidate.due_date)]);
+    else if (candidate.status === "paused") found.push([candidate, "on hold"]);
+  }
+  if (!found.length) return '<p class="muted small">Nothing blocked, waiting, overdue or on hold.</p>';
+  return `<ul class="manual-list">${found.slice(0, 8).map(([candidate, why]) => `<li><button type="button" class="child-link" data-select="${escapeHtml(candidate.id)}">${escapeHtml(candidate.title)}</button><small>${escapeHtml(why)}</small></li>`).join("")}${found.length > 8 ? `<li class="muted small">and ${found.length - 8} more</li>` : ""}</ul>`;
+}
+
+async function addManualSubtasks(button) {
+  const id = state.selectedId;
+  const box = $("#manual-subtasks");
+  const { nodes } = parseOutline(box.value);
+  if (!nodes.length) { toast("Write at least one sub-block"); box.focus(); return; }
+  // Types follow the parent: a phase gets tasks, a task gets subtasks, nested lines go one level deeper.
+  const ladder = ["phase", "milestone", "task", "subtask"];
+  const start = Math.max(0, ladder.indexOf(defaultChildType(id)));
+  const retype = (items, depth) => items.forEach((child) => { child.type = ladder[Math.min(start + depth, ladder.length - 1)]; retype(child.children, depth + 1); });
+  retype(nodes, 0);
+  button.disabled = true;
+  try {
+    const saved = await request("/trees/apply", { method: "POST", body: { parent_id: id, nodes, source: "manual" } });
+    pushUndo(`Add ${saved.count} blocks`, async () => {
+      for (const createdId of saved.created) await request(`/nodes/${createdId}`, { method: "DELETE" }).catch(() => {});
+      emit("sync-now");
+    });
+    box.value = "";
+    emit("sync-now");
+    toast(`Added ${saved.count} block${saved.count === 1 ? "" : "s"} — Ctrl+Z to undo`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function runAssist(action) {
@@ -409,12 +489,15 @@ async function runAssist(action) {
       result = await request(`/ai/nodes/${id}/assist`, { method: "POST", body: { action, guidance, today: localToday(), tz_offset: tzOffset() } });
     }
     if (state.selectedId !== id) return;
+    if (result.notice) toast(result.notice);
     assistResult = { ...result, node_id: id };
     box.innerHTML = resultMarkup(assistResult);
     $$("textarea.autogrow", box).forEach(autoGrow);
     box.scrollIntoView({ block: "nearest", behavior: "smooth" });
   } catch (error) {
-    box.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`;
+    box.innerHTML = `<p class="error">${escapeHtml(error.message)}</p><p class="muted small">The manual tools below work without AI.</p>`;
+    const manual = $("#manual-tools");
+    if (manual) manual.open = true;
   } finally {
     $$(".assist-button", panel()).forEach((button) => {
       button.disabled = button.dataset.assist === "reorganize" && (node(id)?.children.length || 0) < 2;
@@ -580,6 +663,12 @@ async function onClick(event) {
   if (assist) return runAssist(assist);
   const apply = target.closest("[data-apply]");
   if (apply) return applyAssist(apply.dataset.apply, apply);
+  const manual = target.closest("[data-manual]");
+  if (manual?.dataset.manual === "add-subtasks") return addManualSubtasks(manual);
+  if (manual?.dataset.manual === "edit-description") {
+    setTab("overview");
+    return requestAnimationFrame(() => $('[data-field="description"]', panel())?.focus());
+  }
   const plan = target.closest("[data-plan]")?.dataset.plan;
   if (plan) return emit("plan-today", plan);
   const entry = target.closest("[data-delete-entry]")?.dataset.deleteEntry;

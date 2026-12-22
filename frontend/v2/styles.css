@@ -202,7 +202,10 @@ textarea { resize: vertical; }
 .brand img { width: 22px; height: 22px; border-radius: 5px; }
 
 /* ------------------------------------------------------------ app shell */
-.app { height: 100%; display: grid; grid-template-rows: auto 1fr; }
+/* Flex columns, not grid rows: a hidden child (display: none) must never take another child's row. */
+.app { height: 100%; display: flex; flex-direction: column; }
+.app > .topbar { flex: none; }
+.app > main { flex: 1 1 0; min-height: 0; }
 .topbar { display: flex; align-items: center; gap: 14px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elev); min-width: 0; }
 .project-picker { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .project-picker select { width: auto; max-width: 280px; font-weight: 600; background: var(--surface); }
@@ -219,7 +222,8 @@ textarea { resize: vertical; }
 .menu button:hover { background: var(--surface-2); }
 
 /* ------------------------------------------------------------ workspace */
-.workspace { display: grid; grid-template-rows: auto 1fr; min-height: 0; }
+.workspace { display: flex; flex-direction: column; min-height: 0; }
+.workspace > .resume-strip { flex: none; }
 .resume-strip { display: flex; gap: 1px; border-bottom: 1px solid var(--border); background: var(--border); overflow-x: auto; }
 .resume-cell { flex: 1 1 0; min-width: 150px; background: var(--bg-elev); padding: 8px 14px; display: flex; flex-direction: column; gap: 1px; }
 .resume-cell strong, .resume-cell .link { font-size: 13.5px; font-weight: 600; }
@@ -233,8 +237,9 @@ textarea { resize: vertical; }
 .link { background: none; border: 0; padding: 0; text-align: left; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .link:hover { color: var(--accent); }
 
-.split { display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 31vw, 480px); min-height: 0; }
-.tree-area { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
+.split { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr) clamp(340px, 31vw, 480px); min-height: 0; }
+.tree-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.tree-area > .tree-toolbar { flex: none; }
 .tree-toolbar { display: flex; gap: 10px; align-items: center; padding: 7px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elev); flex-wrap: wrap; }
 .search-box { display: flex; align-items: center; gap: 8px; flex: 0 1 280px; }
 .search-box input { padding: 5px 9px; }
@@ -243,7 +248,7 @@ textarea { resize: vertical; }
 .zoom-level { font-size: 11.5px; color: var(--muted); min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; }
 
 .tree-container {
-  position: relative; overflow: hidden; min-height: 0;
+  position: relative; overflow: hidden; min-height: 0; flex: 1 1 0;
   background-color: var(--bg);
   background-image: radial-gradient(var(--grid) 1px, transparent 1px);
   background-size: 22px 22px;

@@ -390,6 +390,7 @@ function install() {
   });
   document.addEventListener("click", (event) => { if (!event.target.closest("#more-menu")) menu.classList.add("hidden"); });
   menu.addEventListener("click", (event) => {
+    if (event.target.closest("a")) { menu.classList.add("hidden"); return; }
     const action = event.target.closest("[data-menu]")?.dataset.menu;
     if (!action) return;
     menu.classList.add("hidden");

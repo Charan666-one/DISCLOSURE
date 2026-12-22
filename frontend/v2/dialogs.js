@@ -428,7 +428,7 @@ async function importFile(file) {
 
 // ================================================================ shortcuts
 export const SHORTCUTS = [
-  ["Workspace", [["↑ ↓ ← →", "Move through the tree"], ["Enter", "Add a sibling"], ["Tab", "Add a child"], ["N", "Add a child"], ["S", "Add a sibling"], ["E / F2", "Rename"], ["C / X", "Complete or reopen"], ["Delete", "Delete (with undo)"], ["Space", "Expand or collapse"], ["F", "Focus mode"], ["T", "Add to today's plan"], ["B", "AI: break into subtasks"]]],
+  ["Workspace", [["↑ ↓ ← →", "Move through the tree"], ["Enter", "Add a sibling"], ["Tab", "Add a child"], ["N", "Add a child"], ["S", "Add a sibling"], ["E / F2", "Rename"], ["C / X", "Complete or reopen"], ["Delete", "Delete (with undo)"], ["Space", "Expand or collapse"], ["F", "Focus mode"], ["T", "Add to today's plan"], ["B", "Break into subtasks (AI, or manual tools)"]]],
   ["Navigate", [["/", "Search the tree"], ["0", "Fit tree to screen"], ["+ / −", "Zoom"], ["[ ]", "Previous / next project"], ["L", "Tree ↔ outline"], ["1 2 3 4", "Panel tabs"], ["G then T/W/J/P", "Today, Week, Journal, Projects"]]],
   ["Anywhere", [["Q", "Quick capture"], ["Ctrl+K", "Quick capture"], ["Ctrl+Z", "Undo"], ["Esc", "Close / exit focus"], ["?", "This help"]]],
 ];

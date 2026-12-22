@@ -39,7 +39,7 @@ from backend.backup import run_scheduled_backup
 from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
-from backend import workspace
+from backend import ai_routes, workspace
 from backend.db import (  # re-exported: tests and tools use main.connect, main.db_path, ...
     JOURNAL_KINDS,
     NODE_COLUMNS,
@@ -2142,6 +2142,7 @@ def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any
 
 
 app.include_router(workspace.router)
+app.include_router(ai_routes.router)
 
 
 @app.get("/")

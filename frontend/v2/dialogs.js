@@ -206,7 +206,7 @@ async function approveTree(button) {
 // ================================================================ quick capture
 const capture = { draft: null, response: null };
 
-export function openCapture(prefill = "") {
+export function openCapture(prefill = "", { review = false } = {}) {
   const dialog = $("#capture-dialog");
   const form = $("#capture-form");
   form.reset();
@@ -219,6 +219,8 @@ export function openCapture(prefill = "") {
   $("#capture-ai-label").textContent = state.ai.enabled ? `Understand with ${state.ai.label}` : "AI off: offline parser";
   dialog.showModal();
   form.elements.text.focus();
+  // From the header field: the text is already typed, so go straight to the review.
+  if (review && prefill.trim()) draftCapture();
 }
 
 async function draftCapture() {

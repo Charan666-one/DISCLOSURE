@@ -79,7 +79,8 @@ export function render() {
   const empty = $("#tree-empty");
   const host = svg();
   if (!project) {
-    empty.classList.remove("hidden");
+    // Before the first load the loading card is showing; the empty card is only for a real "no projects".
+    empty.classList.toggle("hidden", !state.loaded);
     host.classList.add("hidden");
     $("#node-toolbar").classList.add("hidden");
     $("#minimap").classList.add("hidden");
@@ -174,8 +175,13 @@ function nodeMarkup(item, p, matchSet, searching) {
     : leaf ? TYPE_NAMES[type] : `${TYPE_NAMES[type]} · ${done}/${total}`;
   const due = item.due_date && !DONE_STATUSES.has(status)
     ? `<text class="node-due ${dueClass(item)}" x="${p.w - 14}" y="${labelY}" text-anchor="end">${escapeHtml(relativeDue(item.due_date))}</text>` : "";
+  // Leaf cards also name their status, when the label still fits beside the due date.
+  const leafFlag = !leaf ? null : { in_progress: ["active", "IN PROGRESS"], paused: ["hold", "ON HOLD"], completed: ["done", "✓ DONE"] }[status];
+  const dueWidth = due ? relativeDue(item.due_date).length * 6.2 + 10 : 0;
+  const fits = (text) => (label.length + text.length + 3) * 7 <= p.w - (type === "milestone" ? 40 : 30) - dueWidth;
   const flag = status === "blocked" ? '<tspan class="node-flag blocked"> · BLOCKED</tspan>'
-    : waiting ? '<tspan class="node-flag waiting"> · WAITING</tspan>' : "";
+    : waiting ? '<tspan class="node-flag waiting"> · WAITING</tspan>'
+    : leafFlag && fits(leafFlag[1]) ? `<tspan class="node-flag ${leafFlag[0]}"> · ${leafFlag[1]}</tspan>` : "";
   const hidden = item.children.length && isCollapsed(item.id);
   const toggle = item.children.length
     ? `<g class="node-toggle" data-action="toggle" transform="translate(${p.w},${p.h / 2})"><circle r="10"/><text y="4" text-anchor="middle">${hidden ? item.children.length : "−"}</text></g>` : "";

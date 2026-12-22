@@ -4,7 +4,7 @@
 import {
   $, $$, DONE_STATUSES, JOURNAL_KINDS, STATUS_NAMES, STATUS_ORDER, TYPE_NAMES, emit, escapeHtml, hours, isLeaf,
   localToday, node, on, parentId, patchNode, pathOf, pct, projectOf, pushUndo, relativeDue, relativeTime, request,
-  savePref, scheduleSync, shortDate, state, subtree, toast, typeOf, tzOffset, isWaiting, OPEN_STATUSES,
+  savePref, scheduleSync, shortDate, state, subtree, toast, typeOf, tzOffset, isWaiting, OPEN_STATUSES, reindex, recompute,
 } from "./core.js";
 import { parseOutline } from "./outline.mjs";
 
@@ -98,6 +98,10 @@ function refreshHeader() {
   let current = parentId(item.id);
   while (current) { crumbs.unshift(current); current = parentId(current); }
   const [done, total] = state.workItems.get(item.id) || [0, 1];
+  const isRoot = !parentId(item.id);
+  // The root has no "Mark complete" button, so it keeps Completed in the status control.
+  const statuses = STATUS_ORDER.filter((status) => isRoot || status !== "completed");
+  const statusButtons = statuses.map((status) => `<button type="button" class="seg status-${status}${item.status === status ? " on" : ""}" data-status="${status}" aria-pressed="${item.status === status}">${STATUS_NAMES[status]}</button>`).join("");
   head.innerHTML = `
     <div class="crumbs">${crumbs.map((id) => `<button type="button" class="crumb" data-select="${escapeHtml(id)}">${escapeHtml(node(id).title)}</button>`).join('<span aria-hidden="true">›</span>')}</div>
     <div class="panel-title-row">
@@ -107,8 +111,9 @@ function refreshHeader() {
     <textarea class="title-input" data-field="title" rows="1" maxlength="300" aria-label="Title">${escapeHtml(item.title)}</textarea>
     <div class="progress-line"><div class="progress-track"><span class="progress-fill w-${Math.round((state.progress.get(item.id) ?? 0) / 5) * 5}"></span></div>
       <strong>${pct(state.progress.get(item.id))}</strong><span>${isLeaf(item) ? (item.status === "completed" ? "done" : "work item") : `${done} of ${total} work items done`}</span></div>
+    <div class="status-control segmented" role="group" aria-label="Status">${statusButtons}</div>
     <div class="quick-actions">
-      ${parentId(item.id) ? `<button type="button" class="chip-button" data-do="complete">${item.status === "completed" ? "↺ Reopen" : "✓ Complete"}</button>` : ""}
+      ${!isRoot ? `<button type="button" class="button ${item.status === "completed" ? "" : "complete"}" data-do="complete">${item.status === "completed" ? "↺ Reopen" : "✓ Mark complete"} <kbd>C</kbd></button>` : ""}
       <button type="button" class="chip-button" data-do="child">＋ Child</button>
       ${parentId(item.id) ? '<button type="button" class="chip-button" data-do="sibling">＋ Sibling</button>' : ""}
       ${parentId(item.id) ? '<button type="button" class="chip-button" data-do="today">☀ Today</button>' : ""}
@@ -136,18 +141,12 @@ function overviewMarkup(item) {
   const type = typeOf(item);
   const leaf = isLeaf(item);
   const isRoot = !parentId(item.id);
-  const statusButtons = STATUS_ORDER.map((status) => `<button type="button" class="seg status-${status}${item.status === status ? " on" : ""}" data-status="${status}" aria-pressed="${item.status === status}">${STATUS_NAMES[status]}</button>`).join("");
   const priority = [1, 2, 3, 4, 5].map((value) => `<button type="button" class="prio${item.priority === value ? " on" : ""}" data-priority="${value}" aria-pressed="${item.priority === value}" title="Priority ${value}">P${value}</button>`).join("");
   const children = item.children.slice(0, 40);
   const manual = state.mode === "leaves" ? leaf : true;
   return `
-  <section class="field-group">
-    <div class="field-label">Status</div>
-    <div class="segmented" role="group" aria-label="Status">${statusButtons}</div>
-    ${item.status !== "cancelled" ? "" : '<p class="muted small">Cancelled blocks are left out of progress.</p>'}
-    <button type="button" class="text-link small" data-status="${item.status === "cancelled" ? "not_started" : "cancelled"}">${item.status === "cancelled" ? "Restore from cancelled" : "Cancel this block"}</button>
-  </section>
-  <section class="field-grid">
+  ${item.status === "cancelled" ? '<p class="banner">Cancelled blocks are left out of progress.</p>' : ""}
+  <section class="field-grid facts">
     <label><span class="field-label">Type</span><select data-field="node_type">${["phase", "milestone", "task", "subtask"].concat(isRoot ? ["project"] : []).map((value) => `<option value="${value}"${(isRoot ? item.node_type : type) === value ? " selected" : ""}>${TYPE_NAMES[value]}</option>`).join("")}${!["phase", "milestone", "task", "subtask", "project"].includes(item.node_type) ? `<option value="${escapeHtml(item.node_type)}" selected>${escapeHtml(item.node_type)}</option>` : ""}</select></label>
     <div><span class="field-label">Priority</span><div class="prio-row" role="group" aria-label="Priority">${priority}</div></div>
     <label><span class="field-label">Start</span><input type="date" data-field="start_date" value="${escapeHtml(item.start_date || "")}"></label>
@@ -162,7 +161,11 @@ function overviewMarkup(item) {
     <label><span class="field-label">Tags</span><input data-field="tags" value="${escapeHtml((item.tags || []).join(", "))}" placeholder="comma, separated"></label>
     <label><span class="field-label">Notes</span><textarea class="autogrow" data-field="notes" rows="2" maxlength="10000" placeholder="Working notes (use Activity for dated journal entries)">${escapeHtml(item.notes || "")}</textarea></label>
   </section>
-  ${children.length ? `<section class="field-group"><div class="field-label">Sub-blocks <span class="muted">${item.children.length}</span></div><ul class="child-list">${children.map((child) => `<li><button type="button" class="tick-mini${child.status === "completed" ? " on" : ""}" data-tick="${escapeHtml(child.id)}" aria-label="Toggle complete"></button><button type="button" class="child-link status-${child.status}" data-select="${escapeHtml(child.id)}">${escapeHtml(child.title)}</button><span class="muted small">${pct(state.progress.get(child.id))}</span></li>`).join("")}</ul></section>` : ""}
+  <section class="field-group" id="sub-blocks"><div class="field-label">Sub-blocks <span class="muted">${item.children.length ? `${item.children.filter((child) => child.status === "completed").length} of ${item.children.length} done` : "none yet"}</span></div>
+    ${children.length ? `<ul class="child-list">${children.map((child) => `<li><button type="button" class="tick-mini${child.status === "completed" ? " on" : ""}" data-tick="${escapeHtml(child.id)}" aria-label="Toggle complete: ${escapeHtml(child.title)}"></button><button type="button" class="child-link status-${child.status}" data-select="${escapeHtml(child.id)}">${escapeHtml(child.title)}</button><span class="muted small num">${pct(state.progress.get(child.id))}</span></li>`).join("")}</ul>` : ""}
+    <input class="add-child" data-add-child maxlength="300" placeholder="Add a ${escapeHtml(TYPE_NAMES[defaultChildType(item.id)].toLowerCase())} and press Enter" aria-label="Add a sub-block">
+  </section>
+  ${item.status !== "cancelled" ? `<button type="button" class="text-link small cancel-link" data-status="cancelled">Cancel this block</button>` : `<button type="button" class="text-link small cancel-link" data-status="not_started">Restore from cancelled</button>`}
   ${!isRoot ? `<section class="field-group"><span class="field-label">Location</span><div class="move-row"><span class="muted small">In ${escapeHtml(node(parentId(item.id)).title)}</span><button type="button" class="text-link small" data-do="move">Move to…</button></div><div id="move-picker" class="hidden"></div></section>` : ""}
   <section class="field-group meta">
     <div><span>Created</span><span>${escapeHtml(new Date(item.created_at).toLocaleString())}</span></div>
@@ -734,7 +737,37 @@ function onKeydown(event) {
   if (input.matches("textarea[data-field]") && event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); input.blur(); }
   if (input.closest("#journal-form") && event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); submitJournal(input.closest("form")); }
   if (input.id === "assist-guidance" && event.key === "Enter") event.preventDefault();
+  if (input.matches("[data-add-child]") && event.key === "Enter") { event.preventDefault(); addChildFromField(input); }
+  if (input.matches("[data-add-child]") && event.key === "Escape") { input.value = ""; input.blur(); }
   if (input.tagName === "TEXTAREA") requestAnimationFrame(() => autoGrow(input));
+}
+
+/** Quick add from the Sub-blocks field: create, show it at once, keep the field focused for the next one. */
+async function addChildFromField(input) {
+  const parent = state.selectedId;
+  const title = input.value.replace(/\s+/g, " ").trim();
+  if (!parent || !title || input.disabled) return;
+  input.disabled = true;
+  try {
+    const created = await request("/nodes", { method: "POST", body: { title, parent_id: parent, node_type: defaultChildType(parent) } });
+    const owner = node(parent);
+    if (owner && !node(created.id)) { owner.children.push({ ...created, children: created.children || [] }); reindex(); recompute(); }
+    pushUndo(`Add “${title}”`, async () => { await request(`/nodes/${created.id}`, { method: "DELETE" }); emit("sync-now"); });
+    input.value = "";
+    emit("changed", { ids: [created.id] });
+    scheduleSync();
+    if (state.selectedId === parent && activeTab === "overview") {
+      const body = $("#panel-body");
+      body.innerHTML = overviewMarkup(node(parent));
+      $$("textarea.autogrow", body).forEach(autoGrow);
+      loadInsights(parent);
+      $("[data-add-child]", body)?.focus();
+    }
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    input.disabled = false;
+  }
 }
 
 panelSubmit();

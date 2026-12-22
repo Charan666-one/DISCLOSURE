@@ -182,6 +182,30 @@ test("the app shell never lays out by grid rows, so hidden panels cannot collaps
   }
 });
 
+test("motion animates only transform and opacity, and reduced motion turns it off", () => {
+  const css = readFileSync(new URL("../frontend/v2/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /transition:\s*all/, "no transition: all");
+  for (const [, value] of css.matchAll(/transition:\s*([^;}]+)/g)) {
+    for (const part of value.split(/,(?![^(]*\))/)) {
+      const property = part.trim().split(/\s+/)[0];
+      assert.ok(["transform", "opacity", "visibility"].includes(property), `transition on ${property}`);
+    }
+  }
+  for (const [, body] of css.matchAll(/@keyframes [\w-]+ \{([^@]*?)\}\s*\}?/g)) {
+    for (const [, property] of body.matchAll(/([\w-]+):/g)) {
+      assert.ok(["transform", "opacity"].includes(property), `keyframes animate ${property}`);
+    }
+  }
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[^]*animation-duration: 1ms !important/);
+});
+
+test("panel header and tab strip never shrink under the scrolling panel body", () => {
+  const css = readFileSync(new URL("../frontend/v2/styles.css", import.meta.url), "utf8");
+  // A scroll container in a flex column has min-height 0, so without flex: none it collapses and the body covers it.
+  assert.match(css, /\.panel-tabs \{[^}]*overflow-x: auto[^}]*flex: none/);
+  assert.match(css, /\.panel-head \{ flex: none; \}/);
+});
+
 // ---------------------------------------------------------------- manual outline (no AI)
 import { outlineStats, parseLine, parseOutline, typeForDepth } from "../frontend/v2/outline.mjs";
 

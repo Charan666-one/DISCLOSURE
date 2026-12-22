@@ -39,6 +39,7 @@ from backend.backup import run_scheduled_backup
 from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
+from backend import workspace
 from backend.db import (  # re-exported: tests and tools use main.connect, main.db_path, ...
     JOURNAL_KINDS,
     NODE_COLUMNS,
@@ -1330,10 +1331,14 @@ def agenda(
 
     with connect() as connection:
         tree = NodeTree.load(connection, aggregation)
-        overdue, due_soon, in_progress, blocked = [], [], [], []
+        needs = prerequisite_graph(connection)
+        overdue, due_soon, in_progress, blocked, waiting = [], [], [], [], []
+        due_today = 0
         for row in tree.rows.values():
             if row["status"] not in OPEN_STATUSES:
                 continue
+            if row["status"] != "blocked" and (pending := workspace.waiting_on(tree, needs, row["id"])):
+                waiting.append({**_agenda_item(tree, row), "waiting_on": [tree.rows[i]["title"] for i in pending]})
             try:
                 due = date.fromisoformat(row["due_date"]) if row["due_date"] else None
             except ValueError:
@@ -1342,6 +1347,7 @@ def agenda(
                 overdue.append(_agenda_item(tree, row))
             elif due is not None and due <= horizon:
                 due_soon.append(_agenda_item(tree, row))
+                due_today += due == current
             elif row["status"] == "in_progress":
                 in_progress.append(_agenda_item(tree, row))
             if row["status"] == "blocked":
@@ -1396,9 +1402,11 @@ def agenda(
         "due_soon": sorted(due_soon, key=by_due),
         "in_progress": sorted(in_progress, key=by_priority)[:20],
         "blocked": sorted(blocked, key=by_priority)[:20],
+        "waiting": sorted(waiting, key=by_priority)[:20],
+        "due_today": due_today,
         "recent_activity": recent,
         "stats": {
-            "projects": len(tree.children.get(None, [])),
+            "projects": sum(1 for row in tree.children.get(None, []) if row["node_type"] != "inbox"),
             "open": open_nodes,
             "in_progress": sum(1 for row in tree.rows.values() if row["status"] == "in_progress"),
             "completed": sum(1 for row in tree.rows.values() if row["status"] == "completed"),
@@ -2131,6 +2139,9 @@ def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any
             created.append(child_id)
             position += 1
     return {"parent_id": node_id, "created": created}
+
+
+app.include_router(workspace.router)
 
 
 @app.get("/")

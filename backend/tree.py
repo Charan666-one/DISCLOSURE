@@ -20,8 +20,25 @@ def json_value(value: str | None) -> Any:
     return None if value is None else json.loads(value)
 
 
+AGGREGATIONS = ("leaves", "equal", "weighted")
+
+
 class NodeTree:
-    """A snapshot of the node table with calculated progress."""
+    """A snapshot of the node table with calculated progress.
+
+    Progress is always derived from the structure underneath a block:
+
+    * ``leaves`` (default in the app, "work items"): every leaf block is one unit
+      of work. A branch's progress is the share of its non-cancelled leaf blocks
+      that are done, so a nested task is counted exactly once no matter how deep
+      it sits. A completed block counts all of its leaves as done. A manual
+      percentage is honoured on leaf blocks only (partial progress on a single
+      task); on branches it is ignored in this mode.
+    * ``equal``: each direct child weighs the same (averages of averages).
+    * ``weighted``: like ``equal`` with children weighted by priority.
+
+    Cancelled blocks are excluded everywhere.
+    """
 
     def __init__(
         self,
@@ -37,6 +54,7 @@ class NodeTree:
             self.children[row["parent_id"]].append(row)
         self.dependency_counts = dependency_counts
         self._progress: dict[str, float] = {}
+        self._leaves: dict[str, int] = {}
 
     @classmethod
     def load(cls, connection: sqlite3.Connection, aggregation: str = "equal") -> "NodeTree":
@@ -64,14 +82,21 @@ class NodeTree:
             if current in self._progress:
                 continue
             row = self.rows[current]
-            if row["progress_override"] is not None:
-                self._progress[current] = float(row["progress_override"])
-                continue
             counted = [
                 child for child in self.children.get(current, []) if child["status"] != "cancelled"
             ]
+            leaves_mode = self.aggregation == "leaves"
+            if row["progress_override"] is not None and not (leaves_mode and counted):
+                self._progress[current] = (
+                    100.0 if row["status"] == "completed" else float(row["progress_override"])
+                ) if leaves_mode else float(row["progress_override"])
+                if leaves_mode:
+                    self._leaves[current] = 1
+                continue
             if row["status"] == "completed" or not counted:
                 self._progress[current] = 100.0 if row["status"] == "completed" else 0.0
+                if leaves_mode:
+                    self._leaves[current] = self._leaf_count(current) if counted else 1
                 continue
             if not expanded:
                 stack.append((current, True))
@@ -82,6 +107,11 @@ class NodeTree:
                 )
                 continue
             values = [self._progress[child["id"]] for child in counted]
+            if leaves_mode:
+                weights = [self._leaves[child["id"]] for child in counted]
+                self._leaves[current] = sum(weights)
+                self._progress[current] = round(sum(v * w for v, w in zip(values, weights)) / sum(weights), 2)
+                continue
             if self.aggregation == "weighted":
                 weights = [child["priority"] for child in counted]
                 result = sum(v * w for v, w in zip(values, weights)) / sum(weights)
@@ -89,6 +119,33 @@ class NodeTree:
                 result = sum(values) / len(values)
             self._progress[current] = round(result, 2)
         return self._progress[node_id]
+
+    def _leaf_count(self, node_id: str) -> int:
+        """Number of non-cancelled leaf blocks under a block (1 for a leaf)."""
+        total = 0
+        stack = [node_id]
+        while stack:
+            current = stack.pop()
+            counted = [c for c in self.children.get(current, []) if c["status"] != "cancelled"]
+            if not counted:
+                total += 1
+            stack.extend(child["id"] for child in counted)
+        return max(total, 1)
+
+    def work_items(self, node_id: str) -> tuple[int, int]:
+        """(done, total) leaf blocks under a block, for "3 of 8 tasks done" labels."""
+        done = total = 0
+        stack = [(node_id, False)]
+        while stack:
+            current, inherited_done = stack.pop()
+            row = self.rows[current]
+            is_done = inherited_done or row["status"] == "completed"
+            counted = [c for c in self.children.get(current, []) if c["status"] != "cancelled"]
+            if not counted:
+                total += 1
+                done += 1 if is_done else 0
+            stack.extend((child["id"], is_done) for child in counted)
+        return done, total
 
     # ------------------------------------------------------------- serialization
     def serialize_row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -113,6 +170,9 @@ class NodeTree:
             "canvas_y": row["canvas_y"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "estimate_hours": row["estimate_hours"],
+            "actual_hours": row["actual_hours"],
+            "completed_at": row["completed_at"],
             "dependency_count": self.dependency_counts.get(row["id"], 0),
         }
 

@@ -24,6 +24,16 @@ from datetime import date, timedelta
 from functools import lru_cache
 from typing import Any, Callable, Literal
 
+from backend.prompts import (  # noqa: F401  (re-exported for callers and tests)
+    ASSIST_SYSTEMS,
+    BREAKDOWN_SYSTEM,
+    PLAN_SYSTEM,
+    QUICK_ADD_SYSTEM,
+    QUICK_TASK_SYSTEM,
+    REVIEW_SYSTEM,
+    TREE_DETAIL,
+    TREE_SYSTEM,
+)
 from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger("disclosure.ai")
@@ -402,16 +412,6 @@ class QuickAddDraft(BaseModel):
     parent_id: str | None
 
 
-QUICK_ADD_SYSTEM = """You turn one line of free text into a draft block for a personal goal tracker.
-Rules:
-- title: short, imperative, without dates, priority words or hashtags.
-- description: only details the user actually wrote beyond the title; otherwise "".
-- node_type: one lowercase word such as task, goal, milestone, habit, project or research.
-- priority: 1 (low) to 5 (high). Explicit markers win: !high, !urgent or p5 mean 5; !low or p1 mean 1; pN means N. Otherwise words like important, urgent or asap mean 4 or 5, someday means 1 or 2, and no signal means 3.
-- dates: resolve relative dates ("friday", "next week", "in 3 days") against today's date, ISO YYYY-MM-DD; null when absent.
-- tags: hashtags or obvious topic words the user wrote; at most 5; no '#'.
-- status: in_progress only if the user says they already started.
-- parent_id: the id of the best-fitting existing block from the candidate list, or null if none clearly fits. Never invent ids."""
 
 
 def parse_quick_add(text: str, today: date, candidates: list[dict[str, str]]) -> dict[str, Any]:
@@ -452,17 +452,6 @@ class BreakdownProposal(BaseModel):
     blocks: list[ProposedBlock]
 
 
-BREAKDOWN_SYSTEM = """You help someone break a goal in their personal tracker into the next level of concrete sub-blocks.
-Rules:
-- Propose between 3 and 8 sub-blocks, in the order they should be done.
-- Each title is a short, specific, verifiable action or milestone (no numbering).
-- description: one sentence on what "done" looks like.
-- Do not repeat blocks that already exist under this goal.
-- node_type: one lowercase word (task, milestone, research, habit, ...).
-- priority: 1 (low) to 5 (high), relative to the other proposed blocks.
-- estimated_days: realistic effort in days for one person, or null if unknowable.
-- summary: one sentence explaining the approach.
-Match the user's language and level of ambition."""
 
 
 def propose_breakdown(context: dict[str, Any], guidance: str, today: date) -> dict[str, Any]:
@@ -511,15 +500,6 @@ class WeeklyReview(BaseModel):
     reflection_question: str
 
 
-REVIEW_SYSTEM = """You are a warm, concise coach writing someone's weekly review of their personal goals.
-You receive facts computed from their tracker. Use only those facts; never invent progress.
-- headline: one sentence capturing the week.
-- wins: up to 4 concrete accomplishments (empty if none; then be encouraging, not fake).
-- stuck: up to 3 things that are overdue, stale, blocked or at risk, phrased constructively.
-- focus: 2 to 4 items for next week, chosen ONLY from the candidate list, each with a one-sentence why.
-- advice: one practical suggestion based on their patterns.
-- reflection_question: one short question to think about.
-Plain sentences, no markdown."""
 
 
 def weekly_review(facts: dict[str, Any], today: date) -> dict[str, Any]:
@@ -585,24 +565,6 @@ class ProjectPlan(BaseModel):
     risks: list[str]
 
 
-PLAN_SYSTEM = """You are an expert planner. You create a complete, realistic, executable plan for one goal in a personal goal tracker.
-Structure: phases (milestones, in order) -> tasks -> optional subtasks.
-Rules:
-- 3 to 7 phases. Each phase is a meaningful milestone with a clear outcome; its description says what "done" looks like.
-- Keep every description to one short sentence.
-- 2 to 7 tasks per phase. Each task title is a specific, verifiable action starting with a verb (no numbering, no dates in titles).
-- Subtasks only where a task clearly needs 2 to 5 concrete steps; otherwise an empty list. Never more than 5.
-- Do not repeat anything listed as already existing.
-- node_type: one lowercase word (task, research, practice, milestone, habit, review ...).
-- priority: 1 (low) to 5 (high); reserve 5 for critical-path work.
-- estimated_days: realistic effort in working days for this person, using their weekly hours; null if unknowable.
-- Dates: ISO YYYY-MM-DD, never before the start date. Schedule phases sequentially with realistic durations that fit the weekly hours.
-  If there is a deadline, every date must be on or before it; if the work cannot fit, plan the most valuable scope and say so in risks.
-  If there is no deadline, schedule at a sustainable pace. Task due dates must fall inside their phase.
-- depends_on_previous: true when the phase cannot start before the previous one is finished.
-- Include a final phase or task to review, test, publish or celebrate the result when that fits the goal.
-- summary: two sentences describing the approach and pace. risks: up to 4 short, specific risks with mitigations.
-Match the language and ambition of the goal. Use only the information given; ask nothing."""
 
 
 def _clamp_day(value: str | None, low: str, high: str | None) -> str | None:
@@ -703,3 +665,235 @@ def generate_plan(context: dict[str, Any], today: date) -> dict[str, Any]:
         "due_date": deadline,
         "phases": phases,
     }
+
+
+# ======================================================================
+# V2: whole-tree generation, quick task and assist actions.
+# Each returns a validated proposal; nothing here touches the database.
+# ======================================================================
+def generate_tree(request: dict[str, Any], today: date) -> dict[str, Any]:
+    """Generate a complete project tree proposal from a description."""
+    from backend.tree_builder import GeneratedTree, normalize_generated
+
+    start = _valid_day(request.get("start_date")) or (today.isoformat() if request.get("due_date") else None)
+    deadline = _valid_day(request.get("due_date"))
+    if deadline and start and deadline < start:
+        raise AIError(422, "The deadline is before the start date")
+    detail = request.get("detail") or "standard"
+    hours = request.get("hours_per_week")
+    existing = request.get("existing") or []
+    prompt = (
+        f"{_date_context(today)}\n{TREE_DETAIL.get(detail, TREE_DETAIL['standard'])}\n\n"
+        + (f"Project name: {request['title']}\n" if request.get("title") else "")
+        + (f"This tree goes under the existing block: {request['context_path']}\n" if request.get("context_path") else "")
+        + f"Start date: {start or 'not set (leave due dates null)'}\n"
+        f"Deadline: {deadline or 'none'}\n"
+        f"Time available: {f'{hours:g} hours per week' if hours else 'not stated'}\n"
+        + ("Already existing (do not repeat):\n" + "\n".join(f"- {title}" for title in existing[:60]) + "\n"
+           if existing else "")
+        + (f"\nChanges the user wants compared with the previous draft: {request['feedback']}\n"
+           if request.get("feedback") else "")
+        + f"\nProject description:\n<description>\n{request['description']}\n</description>"
+    )
+    raw = _call(GeneratedTree, TREE_SYSTEM, prompt, effort="high", max_tokens=20000, groq_effort="medium")
+    try:
+        proposal = normalize_generated(raw, start, deadline)
+    except ValueError as exc:
+        raise AIError(502, "The AI returned an empty tree; try again or add more detail") from exc
+    if request.get("title"):
+        proposal["project"]["title"] = request["title"].strip()[:300]
+    return proposal
+
+
+class QuickTaskDraft(BaseModel):
+    title: str
+    description: str
+    node_type: Literal["task", "subtask", "milestone"]
+    priority: int
+    due_date: str | None
+    estimate_hours: float | None
+    project_id: str | None
+    parent_id: str | None
+    depends_on: list[str]
+    placement: Literal["clear", "ambiguous", "none"]
+    candidate_ids: list[str]
+    clarification_question: str
+    plan_today: bool
+
+
+def quick_task(text: str, today: date, blocks: list[dict[str, str]], context: str) -> dict[str, Any]:
+    """Extract one task and where it belongs. ``blocks`` are the only valid ids."""
+    listing = "\n".join(f"- {item['id']}: {item['path']}" for item in blocks) or "(no projects yet)"
+    prompt = (
+        f"{_date_context(today)}\nCurrent context: {context or 'none'}\n\n"
+        f"Blocks the task can go under (id: path, the first part of the path is the project):\n{listing}\n\n"
+        f"Sentence:\n<text>\n{text}\n</text>"
+    )
+    # A small output budget: Groq counts the reservation against the per-minute token limit.
+    draft = _call(QuickTaskDraft, QUICK_TASK_SYSTEM, prompt, effort="low", max_tokens=2500)
+    by_id = {item["id"]: item for item in blocks}
+    parent = draft.parent_id if draft.parent_id in by_id else None
+    project = draft.project_id if draft.project_id in by_id else None
+    if parent:
+        project = by_id[parent]["project_id"]
+    elif project:
+        project = by_id[project]["project_id"]
+        parent = project
+    candidates = [cid for cid in dict.fromkeys(draft.candidate_ids) if cid in by_id][:5]
+    placement = draft.placement
+    if placement == "ambiguous" and len(candidates) < 2:
+        placement = "clear" if parent else "none"
+    if placement == "clear" and not parent:
+        placement = "none"
+    due = _valid_day(draft.due_date)
+    estimate = draft.estimate_hours
+    return {
+        "title": (draft.title.strip() or text.strip())[:300],
+        "description": draft.description.strip()[:5000],
+        "node_type": draft.node_type,
+        "priority": min(5, max(1, int(draft.priority))),
+        "due_date": due,
+        "estimate_hours": round(float(estimate), 2) if estimate and estimate > 0 else None,
+        "project_id": project if placement != "none" else None,
+        "parent_id": parent if placement == "clear" else None,
+        "depends_on": [item for item in dict.fromkeys(draft.depends_on) if item in by_id][:10],
+        "placement": placement,
+        "candidates": candidates if placement == "ambiguous" else [],
+        "question": draft.clarification_question.strip()[:300] if placement == "ambiguous" else "",
+        "plan_today": bool(draft.plan_today),
+    }
+
+
+# --------------------------------------------------------------- assist actions
+class DescriptionProposal(BaseModel):
+    description: str
+    rationale: str
+
+
+class MissingStep(BaseModel):
+    parent_id: str
+    title: str
+    description: str
+    type: Literal["milestone", "task", "subtask"]
+    priority: int
+    estimate_hours: float | None
+    rationale: str
+
+
+class MissingSteps(BaseModel):
+    steps: list[MissingStep]
+    summary: str
+
+
+class Blocker(BaseModel):
+    title: str
+    explanation: str
+    severity: Literal["low", "medium", "high"]
+    mitigation: str
+    node_id: str | None
+
+
+class BlockerReport(BaseModel):
+    blockers: list[Blocker]
+    summary: str
+
+
+class NextAction(BaseModel):
+    node_id: str
+    reason: str
+
+
+class NextActions(BaseModel):
+    actions: list[NextAction]
+    summary: str
+
+
+class Group(BaseModel):
+    title: str
+    description: str
+    child_ids: list[str]
+
+
+class Reorganization(BaseModel):
+    groups: list[Group]
+    ungrouped: list[str]
+    order: list[str]
+    rationale: str
+
+
+ASSIST_ACTIONS: dict[str, type[BaseModel]] = {
+    "improve_description": DescriptionProposal,
+    "missing_steps": MissingSteps,
+    "blockers": BlockerReport,
+    "next_actions": NextActions,
+    "reorganize": Reorganization,
+}
+
+
+def assist(action: str, context: dict[str, Any], guidance: str, today: date) -> dict[str, Any]:
+    """Run one assist action on a block. ``context`` lists the only ids the model may use."""
+    output_type = ASSIST_ACTIONS.get(action)
+    if output_type is None:
+        raise AIError(422, "Unknown assist action")
+    lines = "\n".join(context["outline"]) or "(no sub-blocks)"
+    prompt = (
+        f"{_date_context(today)}\n\nBlock: {context['path']}\nType: {context['node_type']}\n"
+        f"Status: {context['status']}; priority {context['priority']}; due {context['due_date'] or 'none'}\n"
+        f"Description: {context['description'] or '(none)'}\n"
+        f"Prerequisites: {', '.join(context['prerequisites']) or 'none'}\n\n"
+        f"Branch outline (id | type | status | title; indentation shows nesting):\n{lines}\n"
+        + (f"\nUser guidance: {guidance}\n" if guidance else "")
+    )
+    effort = "medium" if action in {"missing_steps", "reorganize", "blockers"} else "low"
+    result = _call(output_type, ASSIST_SYSTEMS[action], prompt, effort=effort, max_tokens=4000)
+    ids = set(context["ids"])
+    open_ids = set(context["open_ids"])
+    children = list(context["child_ids"])
+    if action == "improve_description":
+        text = result.description.strip()
+        if not text:
+            raise AIError(502, "The AI returned an empty description; try again")
+        return {"action": action, "description": text[:5000], "rationale": result.rationale.strip()}
+    if action == "missing_steps":
+        steps = []
+        for step in result.steps[:8]:
+            title = " ".join(step.title.split())[:300]
+            if not title:
+                continue
+            steps.append({
+                "parent_id": step.parent_id if step.parent_id in ids else context["id"],
+                "title": title, "description": step.description.strip()[:2000], "type": step.type,
+                "priority": min(5, max(1, int(step.priority))),
+                "estimate_hours": round(step.estimate_hours, 1) if step.estimate_hours and step.estimate_hours > 0 else None,
+                "rationale": step.rationale.strip(),
+            })
+        return {"action": action, "steps": steps, "summary": result.summary.strip()}
+    if action == "blockers":
+        return {"action": action, "summary": result.summary.strip(), "blockers": [
+            {"title": item.title.strip()[:300], "explanation": item.explanation.strip(), "severity": item.severity,
+             "mitigation": item.mitigation.strip(), "node_id": item.node_id if item.node_id in ids else None}
+            for item in result.blockers[:6] if item.title.strip()
+        ]}
+    if action == "next_actions":
+        actions, seen = [], set()
+        for item in result.actions:
+            if item.node_id in open_ids and item.node_id not in seen:
+                seen.add(item.node_id)
+                actions.append({"node_id": item.node_id, "reason": item.reason.strip()})
+        return {"action": action, "summary": result.summary.strip(), "actions": actions[:5]}
+    # reorganize: every direct child exactly once; invented ids dropped.
+    placed: set[str] = set()
+    groups = []
+    for group in result.groups[:6]:
+        members = [cid for cid in dict.fromkeys(group.child_ids) if cid in children and cid not in placed]
+        title = " ".join(group.title.split())[:300]
+        if title and members:
+            placed.update(members)
+            groups.append({"title": title, "description": group.description.strip()[:1000], "child_ids": members})
+    ungrouped = [cid for cid in children if cid not in placed]
+    group_titles = {group["title"] for group in groups}
+    order = [item for item in dict.fromkeys(result.order) if item in group_titles or item in ungrouped]
+    order += [group["title"] for group in groups if group["title"] not in order]
+    order += [cid for cid in ungrouped if cid not in order]
+    return {"action": action, "groups": groups, "ungrouped": ungrouped, "order": order,
+            "rationale": result.rationale.strip()}

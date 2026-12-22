@@ -5,13 +5,11 @@ from collections import Counter
 import json
 import hmac
 import logging
-import os
 import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Literal
 
 from argon2 import PasswordHasher
@@ -39,11 +37,34 @@ from backend.backup import run_scheduled_backup
 from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
+from backend import ai_routes, workspace
+from backend import db as _db
+from backend.db import (  # main.connect and main.db_path stay importable for tests and tools
+    JOURNAL_KINDS,
+    NODE_COLUMNS,
+    OPEN_STATUSES,
+    check_dependency,
+    check_move_keeps_dependencies,
+    connect,
+    encode,
+    get_node,
+    initialize_database,
+    insert_node,
+    is_descendant,
+    next_position,
+    prerequisite_graph,
+    prerequisite_pair,
+    project_root,
+    record_event,
+    status_side_effects,
+    subtree_ids,
+    utc_now,
+)
 
 FRONTEND = ROOT / "frontend"
-STATUSES = ("not_started", "in_progress", "blocked", "completed", "paused", "cancelled")
 DEPENDENCY_KINDS = ("depends_on", "blocks", "related")
 PASSWORD_HASHER = PasswordHasher()
+db_path = _db.db_path  # kept as main.db_path for tests and maintenance scripts
 logger = logging.getLogger("disclosure")
 
 
@@ -65,113 +86,6 @@ class JsonLogFormatter(logging.Formatter):
 logging.basicConfig(level=logging.INFO, handlers=[logging.StreamHandler()])
 for log_handler in logging.getLogger().handlers:
     log_handler.setFormatter(JsonLogFormatter())
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def db_path() -> Path:
-    return load_settings().database_path
-
-
-def connect() -> sqlite3.Connection:
-    path = db_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(descriptor)
-    connection = sqlite3.connect(path, timeout=10, factory=ClosingConnection)
-    os.chmod(path, 0o600)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA journal_mode = WAL")
-    # WAL + NORMAL is durable across application crashes and much faster for
-    # the many small transactions this app performs.
-    connection.execute("PRAGMA synchronous = NORMAL")
-    connection.execute("PRAGMA busy_timeout = 10000")
-    return connection
-
-
-def initialize_database() -> None:
-    with connect() as connection:
-        connection.executescript(
-            """
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS nodes (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL CHECK(length(trim(title)) > 0),
-                description TEXT NOT NULL DEFAULT '',
-                node_type TEXT NOT NULL DEFAULT 'goal',
-                parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-                position INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'not_started'
-                    CHECK(status IN ('not_started','in_progress','blocked','completed','paused','cancelled')),
-                progress_override REAL
-                    CHECK(progress_override IS NULL OR (progress_override >= 0 AND progress_override <= 100)),
-                priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
-                start_date TEXT,
-                due_date TEXT,
-                tags TEXT NOT NULL DEFAULT '[]',
-                notes TEXT NOT NULL DEFAULT '',
-                attachments TEXT NOT NULL DEFAULT '[]',
-                metadata TEXT NOT NULL DEFAULT '{}',
-                canvas_x REAL,
-                canvas_y REAL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_nodes_parent_position ON nodes(parent_id, position);
-            CREATE TABLE IF NOT EXISTS dependencies (
-                source_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                target_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL CHECK(kind IN ('depends_on','blocks','related')),
-                created_at TEXT NOT NULL,
-                PRIMARY KEY(source_id, target_id, kind),
-                CHECK(source_id <> target_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_dependencies_target ON dependencies(target_id, kind);
-            CREATE TABLE IF NOT EXISTS events (
-                id TEXT PRIMARY KEY,
-                node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
-                node_title TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                from_value TEXT,
-                to_value TEXT,
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_node_created ON events(node_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_events_type_created ON events(event_type, created_at DESC);
-            CREATE TABLE IF NOT EXISTS auth_sessions (
-                token_hash TEXT PRIMARY KEY,
-                csrf_hash TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
-            CREATE TABLE IF NOT EXISTS login_attempts (
-                client_key_hash TEXT PRIMARY KEY,
-                failures INTEGER NOT NULL,
-                window_started_at INTEGER NOT NULL,
-                blocked_until INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            COMMIT;
-            """
-        )
-        connection.execute("BEGIN IMMEDIATE")
-        columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
-        }
-        for column in ("canvas_x", "canvas_y"):
-            if column not in columns:
-                connection.execute(f"ALTER TABLE nodes ADD COLUMN {column} REAL")
-        connection.execute("COMMIT")
 
 
 async def _backup_scheduler() -> None:
@@ -248,6 +162,8 @@ class NodeCreate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict, max_length=100)
     canvas_x: float | None = Field(default=None, ge=0, le=100000)
     canvas_y: float | None = Field(default=None, ge=0, le=100000)
+    estimate_hours: float | None = Field(default=None, ge=0, le=100000)
+    actual_hours: float | None = Field(default=None, ge=0, le=100000)
 
     @model_validator(mode="after")
     def title_not_blank(self):
@@ -302,6 +218,8 @@ class NodeUpdate(BaseModel):
     metadata: dict[str, Any] | None = Field(default=None, max_length=100)
     canvas_x: float | None = Field(default=None, ge=0, le=100000)
     canvas_y: float | None = Field(default=None, ge=0, le=100000)
+    estimate_hours: float | None = Field(default=None, ge=0, le=100000)
+    actual_hours: float | None = Field(default=None, ge=0, le=100000)
 
     @model_validator(mode="after")
     def title_not_blank(self):
@@ -354,14 +272,6 @@ class DependencyCreate(BaseModel):
 
 class LoginPayload(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
-
-
-class ClosingConnection(sqlite3.Connection):
-    def __exit__(self, exc_type, exc_value, traceback):
-        try:
-            return super().__exit__(exc_type, exc_value, traceback)
-        finally:
-            self.close()
 
 
 DEFAULT_BODY_LIMIT = 1024 * 1024
@@ -799,43 +709,6 @@ def logout(request: Request, response: Response) -> Response:
     return response
 
 
-def encode(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def record_event(
-    connection: sqlite3.Connection,
-    node_id: str | None,
-    node_title: str,
-    event_type: str,
-    from_value: Any = None,
-    to_value: Any = None,
-    note: str = "",
-) -> None:
-    connection.execute(
-        """INSERT INTO events
-           (id,node_id,node_title,event_type,from_value,to_value,note,created_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (
-            str(uuid.uuid4()),
-            node_id,
-            node_title,
-            event_type,
-            None if from_value is None else encode(from_value),
-            None if to_value is None else encode(to_value),
-            note,
-            utc_now(),
-        ),
-    )
-
-
-def get_node(connection: sqlite3.Connection, node_id: str) -> sqlite3.Row:
-    row = connection.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Node not found")
-    return row
-
-
 def serialize_node(
     connection: sqlite3.Connection,
     node_id: str,
@@ -879,18 +752,6 @@ def validate_node_hierarchy(connection: sqlite3.Connection) -> None:
         completed.update(path)
 
 
-def is_descendant(connection: sqlite3.Connection, candidate_id: str, node_id: str) -> bool:
-    current_id: str | None = candidate_id
-    while current_id is not None:
-        if current_id == node_id:
-            return True
-        row = connection.execute(
-            "SELECT parent_id FROM nodes WHERE id = ?", (current_id,)
-        ).fetchone()
-        current_id = None if row is None else row["parent_id"]
-    return False
-
-
 @app.get("/api/health")
 def health() -> dict[str, str]:
     try:
@@ -906,7 +767,7 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/nodes")
-def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> JSONResponse:
+def list_nodes(aggregation: Literal["leaves", "equal", "weighted"] = "equal") -> JSONResponse:
     # Returned directly: the nested tree is already plain JSON data, and skipping
     # response-model serialization is faster and has no nesting-depth limit.
     with connect() as connection:
@@ -916,45 +777,30 @@ def list_nodes(aggregation: Literal["equal", "weighted"] = "equal") -> JSONRespo
 
 @app.post("/api/nodes", status_code=201)
 def create_node(payload: NodeCreate) -> JSONResponse:
-    node_id = str(uuid.uuid4())
-    now = utc_now()
     with connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         if payload.parent_id is not None:
             get_node(connection, payload.parent_id)
-        position = payload.position
-        if position is None:
-            row = connection.execute(
-                "SELECT COALESCE(MAX(position), -1) + 1 AS next_position FROM nodes WHERE parent_id IS ?",
-                (payload.parent_id,),
-            ).fetchone()
-            position = row["next_position"]
-        connection.execute(
-            """INSERT INTO nodes
-               (id,title,description,node_type,parent_id,position,status,progress_override,
-                priority,start_date,due_date,tags,notes,attachments,metadata,canvas_x,canvas_y,
-                created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                node_id,
-                payload.title.strip(),
-                payload.description,
-                payload.node_type,
-                payload.parent_id,
-                position,
-                payload.status,
-                payload.progress_override,
-                payload.priority,
-                payload.start_date,
-                payload.due_date,
-                encode(payload.tags),
-                payload.notes,
-                encode(payload.attachments),
-                encode(payload.metadata),
-                payload.canvas_x,
-                payload.canvas_y,
-                now,
-                now,
-            ),
+        node_id = insert_node(
+            connection,
+            title=payload.title.strip(),
+            description=payload.description,
+            node_type=payload.node_type,
+            parent_id=payload.parent_id,
+            position=payload.position,
+            status=payload.status,
+            progress_override=payload.progress_override,
+            priority=payload.priority,
+            start_date=payload.start_date,
+            due_date=payload.due_date,
+            tags=payload.tags,
+            notes=payload.notes,
+            attachments=payload.attachments,
+            metadata=payload.metadata,
+            canvas_x=payload.canvas_x,
+            canvas_y=payload.canvas_y,
+            estimate_hours=payload.estimate_hours,
+            actual_hours=payload.actual_hours,
         )
         record_event(
             connection,
@@ -972,7 +818,7 @@ def create_node(payload: NodeCreate) -> JSONResponse:
 
 
 @app.get("/api/nodes/{node_id}")
-def read_node(node_id: str, aggregation: Literal["equal", "weighted"] = "equal") -> dict[str, Any]:
+def read_node(node_id: str, aggregation: Literal["leaves", "equal", "weighted"] = "equal") -> dict[str, Any]:
     with connect() as connection:
         get_node(connection, node_id)
         result = serialize_node(connection, node_id, aggregation, include_children=False)
@@ -999,18 +845,18 @@ def update_node(node_id: str, payload: NodeUpdate) -> JSONResponse:
         final_due = changes.get("due_date", current["due_date"])
         if ({"start_date", "due_date"} & changes.keys()) and final_start and final_due and final_start > final_due:
             raise HTTPException(status_code=422, detail="Start date cannot be after the due date")
+        moved = "parent_id" in changes and changes["parent_id"] != current["parent_id"]
+        old_project = project_root(connection, node_id) if moved else None
         if "parent_id" in changes:
             parent_id = changes["parent_id"]
             if parent_id is not None:
                 get_node(connection, parent_id)
                 if is_descendant(connection, parent_id, node_id):
                     raise HTTPException(status_code=409, detail="A node cannot be moved under itself or its descendants")
-            if changes["parent_id"] != current["parent_id"] and "position" not in changes:
-                next_position = connection.execute(
-                    "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id IS ?",
-                    (changes["parent_id"],),
-                ).fetchone()[0]
-                changes["position"] = next_position
+            if moved:
+                check_move_keeps_dependencies(connection, node_id, parent_id)
+            if moved and "position" not in changes:
+                changes["position"] = next_position(connection, parent_id)
         if "title" in changes:
             changes["title"] = changes["title"].strip()
         for field in ("tags", "attachments", "metadata"):
@@ -1070,6 +916,8 @@ def update_node(node_id: str, payload: NodeUpdate) -> JSONResponse:
         if untracked:
             record_event(connection, node_id, changes.get("title", current["title"]), "node.updated", to_value={field: changes[field] for field in untracked})
         changes["updated_at"] = utc_now()
+        if "status" in changes:
+            changes.update(status_side_effects(changes["status"], current["status"], changes["updated_at"]))
         assignments = ", ".join(f"{field} = ?" for field in changes)
         connection.execute(
             f"UPDATE nodes SET {assignments} WHERE id = ?",
@@ -1099,6 +947,16 @@ def update_node(node_id: str, payload: NodeUpdate) -> JSONResponse:
                         "UPDATE nodes SET position = ? WHERE id = ?",
                         (position, sibling["id"]),
                     )
+        if moved:
+            new_project = project_root(connection, node_id)
+            if new_project != old_project:
+                # Journal entries about the moved blocks follow them to their new project.
+                moved_ids = subtree_ids(connection, node_id)
+                placeholders = ",".join("?" for _ in moved_ids)
+                connection.execute(
+                    f"UPDATE journal_entries SET project_id = ? WHERE node_id IN ({placeholders})",
+                    (new_project, *moved_ids),
+                )
         return node_response(connection, node_id)
 
 
@@ -1187,12 +1045,7 @@ def add_dependency(node_id: str, payload: DependencyCreate) -> dict[str, str]:
         connection.execute("BEGIN IMMEDIATE")
         source = get_node(connection, node_id)
         target = get_node(connection, payload.target_id)
-        if node_id == payload.target_id:
-            raise HTTPException(status_code=409, detail="A node cannot relate to itself")
-        if payload.kind == "depends_on":
-            # source depends on target; adding this edge is invalid if target already depends on source.
-            if is_dependency_reachable(connection, payload.target_id, node_id):
-                raise HTTPException(status_code=409, detail="Dependency would create a cycle")
+        check_dependency(connection, node_id, payload.target_id, payload.kind)
         created_at = utc_now()
         try:
             connection.execute(
@@ -1209,28 +1062,6 @@ def add_dependency(node_id: str, payload: DependencyCreate) -> dict[str, str]:
             to_value={"target_id": target["id"], "target_title": target["title"], "kind": payload.kind},
         )
         return {"source_id": node_id, "target_id": payload.target_id, "kind": payload.kind}
-
-
-def is_dependency_reachable(
-    connection: sqlite3.Connection, start_id: str, sought_id: str
-) -> bool:
-    pending = [start_id]
-    visited: set[str] = set()
-    while pending:
-        current = pending.pop()
-        if current == sought_id:
-            return True
-        if current in visited:
-            continue
-        visited.add(current)
-        pending.extend(
-            row["target_id"]
-            for row in connection.execute(
-                "SELECT target_id FROM dependencies WHERE source_id = ? AND kind = 'depends_on'",
-                (current,),
-            ).fetchall()
-        )
-    return False
 
 
 @app.delete("/api/nodes/{node_id}/dependencies/{target_id}", status_code=204)
@@ -1262,11 +1093,6 @@ def remove_dependency(
 # Trash: deleted subtrees are snapshotted in their node.deleted event so they
 # can be restored with their original IDs, dependencies and history.
 # --------------------------------------------------------------------------
-NODE_COLUMNS = (
-    "id", "title", "description", "node_type", "parent_id", "position", "status",
-    "progress_override", "priority", "start_date", "due_date", "tags", "notes",
-    "attachments", "metadata", "canvas_x", "canvas_y", "created_at", "updated_at",
-)
 TRASH_RETENTION_DAYS = 30
 
 
@@ -1288,10 +1114,29 @@ def _subtree_snapshot(connection: sqlite3.Connection, node_id: str) -> dict[str,
             f"SELECT id, node_id FROM events WHERE node_id IN ({placeholders})", ids
         )
     }
+    journal = [
+        dict(row)
+        for row in connection.execute(
+            f"SELECT * FROM journal_entries WHERE project_id IN ({placeholders})", ids
+        )
+    ]
+    journal_links = {
+        row["id"]: row["node_id"]
+        for row in connection.execute(
+            f"SELECT id, node_id FROM journal_entries WHERE node_id IN ({placeholders})", ids
+        )
+    }
+    plan_items = [
+        dict(row)
+        for row in connection.execute(f"SELECT * FROM plan_items WHERE node_id IN ({placeholders})", ids)
+    ]
     return {
         "nodes": [{column: tree.rows[item][column] for column in NODE_COLUMNS} for item in ids],
         "dependencies": dependencies,
         "events": events,
+        "journal": journal,          # entries of a deleted project (removed with it)
+        "journal_links": journal_links,  # entries elsewhere that pointed at a deleted block
+        "plan_items": plan_items,
     }
 
 
@@ -1356,6 +1201,8 @@ def restore_from_trash(event_id: str) -> dict[str, Any]:
         now = utc_now()
         for index, item in enumerate([root, *nodes[1:]]):
             values = {column: item.get(column) for column in NODE_COLUMNS}
+            if values["status"] == "completed" and not values["completed_at"]:
+                values["completed_at"] = values["updated_at"]  # snapshot taken before V2
             if index == 0:
                 values["updated_at"] = now
             connection.execute(
@@ -1375,6 +1222,27 @@ def restore_from_trash(event_id: str) -> dict[str, Any]:
                 ),
             )
             restored_dependencies += cursor.rowcount
+        for entry in snapshot.get("journal", []):
+            connection.execute(
+                """INSERT OR IGNORE INTO journal_entries
+                   (id, project_id, node_id, kind, body, created_at, updated_at)
+                   SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)""",
+                (entry["id"], entry["project_id"], None, entry["kind"], entry["body"],
+                 entry["created_at"], entry["updated_at"], entry["project_id"]),
+            )
+        journal_links = dict(snapshot.get("journal_links", {}))
+        journal_links.update({entry["id"]: entry["node_id"] for entry in snapshot.get("journal", []) if entry["node_id"]})
+        for entry_id, linked_node in journal_links.items():
+            connection.execute(
+                """UPDATE journal_entries SET node_id = ? WHERE id = ? AND node_id IS NULL
+                   AND EXISTS (SELECT 1 FROM nodes WHERE id = ?)""",
+                (linked_node, entry_id, linked_node),
+            )
+        for item in snapshot.get("plan_items", []):
+            connection.execute(
+                "INSERT OR IGNORE INTO plan_items (id, node_id, plan_date, position, created_at) VALUES (?,?,?,?,?)",
+                (item["id"], item["node_id"], item["plan_date"], item["position"], item["created_at"]),
+            )
         links = dict(snapshot.get("events", {}))
         links[event_id] = root["id"]
         for linked_event_id, node_id in links.items():
@@ -1419,7 +1287,6 @@ def _renumber_siblings(
 # --------------------------------------------------------------------------
 # Focus agenda: what needs attention across every project.
 # --------------------------------------------------------------------------
-OPEN_STATUSES = {"not_started", "in_progress", "blocked", "paused"}
 
 
 def _agenda_item(tree: NodeTree, row: sqlite3.Row) -> dict[str, Any]:
@@ -1449,7 +1316,7 @@ def agenda(
     today: str | None = Query(default=None, max_length=10),
     days: int = Query(default=7, ge=1, le=90),
     tz_offset: int = Query(default=0, ge=-840, le=840, description="JavaScript getTimezoneOffset() minutes"),
-    aggregation: Literal["equal", "weighted"] = "equal",
+    aggregation: Literal["leaves", "equal", "weighted"] = "equal",
 ) -> dict[str, Any]:
     offset = timedelta(minutes=tz_offset)
     try:
@@ -1460,10 +1327,14 @@ def agenda(
 
     with connect() as connection:
         tree = NodeTree.load(connection, aggregation)
-        overdue, due_soon, in_progress, blocked = [], [], [], []
+        needs = prerequisite_graph(connection)
+        overdue, due_soon, in_progress, blocked, waiting = [], [], [], [], []
+        due_today = 0
         for row in tree.rows.values():
             if row["status"] not in OPEN_STATUSES:
                 continue
+            if row["status"] != "blocked" and (pending := workspace.waiting_on(tree, needs, row["id"])):
+                waiting.append({**_agenda_item(tree, row), "waiting_on": [tree.rows[i]["title"] for i in pending]})
             try:
                 due = date.fromisoformat(row["due_date"]) if row["due_date"] else None
             except ValueError:
@@ -1472,6 +1343,7 @@ def agenda(
                 overdue.append(_agenda_item(tree, row))
             elif due is not None and due <= horizon:
                 due_soon.append(_agenda_item(tree, row))
+                due_today += due == current
             elif row["status"] == "in_progress":
                 in_progress.append(_agenda_item(tree, row))
             if row["status"] == "blocked":
@@ -1526,9 +1398,11 @@ def agenda(
         "due_soon": sorted(due_soon, key=by_due),
         "in_progress": sorted(in_progress, key=by_priority)[:20],
         "blocked": sorted(blocked, key=by_priority)[:20],
+        "waiting": sorted(waiting, key=by_priority)[:20],
+        "due_today": due_today,
         "recent_activity": recent,
         "stats": {
-            "projects": len(tree.children.get(None, [])),
+            "projects": sum(1 for row in tree.children.get(None, []) if row["node_type"] != "inbox"),
             "open": open_nodes,
             "in_progress": sum(1 for row in tree.rows.values() if row["status"] == "in_progress"),
             "completed": sum(1 for row in tree.rows.values() if row["status"] == "completed"),
@@ -1543,7 +1417,7 @@ def agenda(
 # Export / import: own your data in a portable JSON file.
 # --------------------------------------------------------------------------
 EXPORT_FORMAT = "disclosure-export"
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2  # 2 adds journal, plan_items, weekly_goals and effort fields
 
 
 @app.get("/api/export")
@@ -1577,6 +1451,12 @@ def export_data(include_history: bool = True) -> JSONResponse:
                 }
                 for row in connection.execute("SELECT * FROM events ORDER BY created_at, id")
             ]
+        journal = [dict(row) for row in connection.execute("SELECT * FROM journal_entries ORDER BY created_at, id")]
+        plan_items = [dict(row) for row in connection.execute("SELECT * FROM plan_items ORDER BY plan_date, position")]
+        weekly_goals = [
+            {**dict(row), "done": bool(row["done"])}
+            for row in connection.execute("SELECT * FROM weekly_goals ORDER BY week_start, position")
+        ]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return JSONResponse(
         {
@@ -1586,6 +1466,9 @@ def export_data(include_history: bool = True) -> JSONResponse:
             "nodes": nodes,
             "dependencies": dependencies,
             "events": history,
+            "journal": journal,
+            "plan_items": plan_items,
+            "weekly_goals": weekly_goals,
         },
         headers={"Content-Disposition": f'attachment; filename="disclosure-export-{stamp}.json"'},
     )
@@ -1593,6 +1476,7 @@ def export_data(include_history: bool = True) -> JSONResponse:
 
 class ImportNode(NodeCreate):
     id: str = Field(min_length=1, max_length=200)
+    completed_at: str | None = Field(default=None, max_length=40)
 
 
 class ImportDependency(BaseModel):
@@ -1601,10 +1485,19 @@ class ImportDependency(BaseModel):
     kind: Literal["depends_on", "blocks", "related"] = "depends_on"
 
 
+class ImportJournalEntry(BaseModel):
+    project_id: str = Field(min_length=1, max_length=200)
+    node_id: str | None = Field(default=None, max_length=200)
+    kind: Literal[JOURNAL_KINDS] = "note"  # type: ignore[valid-type]
+    body: str = Field(min_length=1, max_length=20000)
+    created_at: str | None = Field(default=None, max_length=40)
+
+
 class ImportPayload(BaseModel):
     format: str | None = None
     nodes: list[ImportNode] = Field(min_length=1, max_length=20000)
     dependencies: list[ImportDependency] = Field(default_factory=list, max_length=50000)
+    journal: list[ImportJournalEntry] = Field(default_factory=list, max_length=50000)
 
 
 @app.post("/api/import", status_code=201)
@@ -1650,38 +1543,60 @@ def import_data(payload: ImportPayload) -> dict[str, Any]:
             else:
                 position = positions.get(parent, 0)
                 positions[parent] = position + 1
-            connection.execute(
-                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
-                (
-                    id_map[node.id], node.title.strip(), node.description, node.node_type, parent,
-                    position, node.status, node.progress_override, node.priority, node.start_date,
-                    node.due_date, encode(node.tags), node.notes, encode(node.attachments),
-                    encode(node.metadata), None, None, now, now,
-                ),
+            insert_node(
+                connection,
+                id=id_map[node.id], title=node.title.strip(), description=node.description,
+                node_type=node.node_type, parent_id=parent, position=position, status=node.status,
+                progress_override=node.progress_override, priority=node.priority,
+                start_date=node.start_date, due_date=node.due_date, tags=node.tags, notes=node.notes,
+                attachments=node.attachments, metadata=node.metadata,
+                estimate_hours=node.estimate_hours, actual_hours=node.actual_hours,
+                completed_at=node.completed_at if node.status == "completed" else None,
+                created_at=now, updated_at=now,
             )
             record_event(
                 connection, id_map[node.id], node.title.strip(), "node.created",
                 to_value={"title": node.title.strip(), "parent_id": parent}, note="imported",
             )
         imported_dependencies = skipped = 0
+        needs = prerequisite_graph(connection)  # kept up to date locally: one query, not one per edge
         for dependency in payload.dependencies:
             source = id_map.get(dependency.source_id)
             target = id_map.get(dependency.target_id)
-            if source is None or target is None or source == target or (
-                dependency.kind == "depends_on" and is_dependency_reachable(connection, target, source)
-            ):
+            if source is None or target is None:
                 skipped += 1
+                continue
+            try:
+                check_dependency(connection, source, target, dependency.kind, needs=needs)
+            except HTTPException:
+                skipped += 1  # cycles and parent/child prerequisites are not imported
                 continue
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO dependencies (source_id,target_id,kind,created_at) VALUES (?,?,?,?)",
                 (source, target, dependency.kind, now),
             )
             imported_dependencies += cursor.rowcount
+            pair = prerequisite_pair(source, target, dependency.kind)
+            if pair:
+                needs.setdefault(pair[0], set()).add(pair[1])
+        imported_journal = 0
+        for entry in payload.journal:
+            project = id_map.get(entry.project_id)
+            if project is None or project not in {id_map[root.id] for root in children.get(None, [])}:
+                continue
+            connection.execute(
+                """INSERT INTO journal_entries (id, project_id, node_id, kind, body, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (str(uuid.uuid4()), project, id_map.get(entry.node_id) if entry.node_id else None,
+                 entry.kind, entry.body, entry.created_at or now, now),
+            )
+            imported_journal += 1
     return {
         "projects": [id_map[node.id] for node in children.get(None, [])],
         "nodes_imported": len(ordered),
         "dependencies_imported": imported_dependencies,
         "dependencies_skipped": skipped,
+        "journal_imported": imported_journal,
     }
 
 
@@ -1736,7 +1651,11 @@ def bulk_status(payload: BulkStatusPayload) -> dict[str, Any]:
                 continue
             record_event(connection, node_id, row["title"], "status.changed",
                          from_value=row["status"], to_value=status, note=note)
-            connection.execute("UPDATE nodes SET status = ?, updated_at = ? WHERE id = ?", (status, now, node_id))
+            extra = status_side_effects(status, row["status"], now)
+            connection.execute(
+                "UPDATE nodes SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?",
+                (status, now, extra.get("completed_at", row["completed_at"]), node_id),
+            )
             changed.append({"id": node_id, "previous_status": row["status"], "status": status})
     return {"changed": changed}
 
@@ -1745,7 +1664,7 @@ def bulk_status(payload: BulkStatusPayload) -> dict[str, Any]:
 def insights_overview(
     today: str | None = Query(default=None, max_length=10),
     tz_offset: int = Query(default=0, ge=-840, le=840),
-    aggregation: Literal["equal", "weighted"] = "equal",
+    aggregation: Literal["leaves", "equal", "weighted"] = "equal",
 ) -> dict[str, Any]:
     current, offset = _resolve_today(today, tz_offset)
     with connect() as connection:
@@ -1758,7 +1677,7 @@ def node_insights(
     node_id: str,
     today: str | None = Query(default=None, max_length=10),
     tz_offset: int = Query(default=0, ge=-840, le=840),
-    aggregation: Literal["equal", "weighted"] = "equal",
+    aggregation: Literal["leaves", "equal", "weighted"] = "equal",
 ) -> dict[str, Any]:
     current, _ = _resolve_today(today, tz_offset)
     with connect() as connection:
@@ -2118,20 +2037,14 @@ def apply_plan(payload: PlanApplyPayload) -> dict[str, Any]:
         def insert(title: str, parent_id: str | None, node_type: str, *, description: str = "",
                    priority: int = 3, start_date: str | None = None, due_date: str | None = None,
                    estimated_days: float | None = None) -> str:
-            node_id = str(uuid.uuid4())
-            position = connection.execute(
-                "SELECT COALESCE(MAX(position), -1) + 1 FROM nodes WHERE parent_id IS ?", (parent_id,)
-            ).fetchone()[0]
             metadata: dict[str, Any] = {"source": payload.source}
             if estimated_days is not None:
                 metadata["estimated_days"] = estimated_days
             start_date, due_date = _checked_dates(start_date, due_date)
-            connection.execute(
-                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
-                (
-                    node_id, title.strip(), description, node_type, parent_id, position, "not_started",
-                    None, priority, start_date, due_date, "[]", "", "[]", encode(metadata), None, None, now, now,
-                ),
+            node_id = insert_node(
+                connection, title=title.strip(), description=description, node_type=node_type,
+                parent_id=parent_id, priority=priority, start_date=start_date, due_date=due_date,
+                metadata=metadata, created_at=now, updated_at=now,
             )
             record_event(
                 connection, node_id, title.strip(), "node.created",
@@ -2206,16 +2119,13 @@ def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any
             title = block.title.strip()
             if not title:
                 raise HTTPException(status_code=422, detail="title cannot be blank")
-            child_id = str(uuid.uuid4())
             metadata: dict[str, Any] = {"source": payload.source}
             if block.estimated_days is not None:
                 metadata["estimated_days"] = block.estimated_days
-            connection.execute(
-                f"INSERT INTO nodes ({','.join(NODE_COLUMNS)}) VALUES ({','.join('?' for _ in NODE_COLUMNS)})",
-                (
-                    child_id, title, block.description, block.node_type, node_id, position, "not_started",
-                    None, block.priority, None, None, "[]", "", "[]", encode(metadata), None, None, now, now,
-                ),
+            child_id = insert_node(
+                connection, title=title, description=block.description, node_type=block.node_type,
+                parent_id=node_id, position=position, priority=block.priority, metadata=metadata,
+                created_at=now, updated_at=now,
             )
             record_event(
                 connection, child_id, title, "node.created",
@@ -2225,6 +2135,10 @@ def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any
             created.append(child_id)
             position += 1
     return {"parent_id": node_id, "created": created}
+
+
+app.include_router(workspace.router)
+app.include_router(ai_routes.router)
 
 
 @app.get("/")

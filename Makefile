@@ -14,8 +14,8 @@ test-backend:
 	$(PYTHON) -m pytest -q
 
 test-frontend:
-	node --check frontend/progress-map.js
-	node --test tests/test_progress_map_layout.mjs
+	for file in frontend/v2/*.js frontend/v2/*.mjs; do node --check "$$file" || exit 1; done
+	node --test tests/test_v2_frontend.mjs
 
 lint:
 	$(PYTHON) -m pyflakes backend tests

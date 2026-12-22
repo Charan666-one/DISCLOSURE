@@ -1,24 +1,27 @@
-# DISCLOSURE — Personal Goal Tracker
+# DISCLOSURE — Visual Project Execution Workspace
 
-A private, local-first goal and progress tracker. The tracker is the source of truth: built-in machine learning and optional AI assistance (Groq or Claude) only *propose* things, and nothing is saved until you accept it. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
+A private, single-owner workspace for planning and executing personal projects. **The tree is the workspace, the right panel is the control centre, and AI is the planner.** The tracker is the source of truth: built-in machine learning and optional AI assistance (Groq or Claude) only *propose* things, and nothing is saved until you accept it. Hosted deployments use authenticated, persistent server-side SQLite storage rather than browser-only storage.
 
 **Live deployment:** https://disclosure-production-43e97c22.up.railway.app
 
 ## Daily use at a glance
 
-- **Today's focus:** the panel at the top collects *overdue*, *due in the next 7 days*, *in motion* and *blocked* blocks across every project. Click any item to jump straight to it on its map. The header shows projects, blocks in motion, blocks completed this week, and your current day streak (consecutive days with any recorded activity).
-- **Keyboard first:** press <kbd>?</kbd> in the app for the full list. Highlights: <kbd>/</kbd> search, <kbd>N</kbd> add child, <kbd>S</kbd> add sibling, <kbd>E</kbd> edit, <kbd>C</kbd> complete/reopen, <kbd>L</kbd> map/checklist, arrow keys move around the tree, <kbd>[</kbd>/<kbd>]</kbd> switch project, <kbd>Del</kbd> delete, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo.
-- **Marking progress, fast:**
-  - **Tick on the map:** every card has a ✓ circle. Click it to complete the block, or click again to reopen it.
-  - **Checklist view:** press <kbd>L</kbd> or click **☑ Checklist** to see the whole project as an indented to-do list with a done circle, status dropdown, progress and due date on every row. <kbd>↑</kbd>/<kbd>↓</kbd> move between rows and <kbd>X</kbd> or <kbd>Space</kbd> ticks the focused one. Filter by *All*, *Open* or *Done*.
-  - **Bulk marking:** tick the boxes on the left (or *All*) and mark every selected block *Complete*, *In progress*, *Not started*, *Blocked* or *Paused* at once.
-  - **Finish a whole branch:** completing a block that still has open sub-blocks asks whether to complete them too.
-  - **Detail panel:** one-click status buttons, plus 0/25/50/75/100% progress buttons next to the slider.
-  - **Undo:** every marking action, single or bulk, is undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
-- **Nothing is lost by accident:** deleting a block or project moves it to **More → Recently deleted** for 30 days, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> restores it with its original IDs, children, dependencies and history.
-- **Own your data:** **More → Export data** downloads a JSON file of all projects, dependencies and history. **More → Import data** loads an export as new project copies, which is useful for moving between your local and hosted instances or for templates.
-- **Automatic backups:** a verified SQLite backup is taken at startup and every 24 hours, keeping the newest 14 (both configurable).
-- **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30 days) and each device keeps its own session, so signing in on your phone does not sign out your laptop.
+- **Workspace:** the selected project is drawn as a connected execution tree (Project → Phase → Milestone → Task → Subtask, any depth) taking about two thirds of the screen. The right-hand **control panel** shows the selected block in four tabs: **Overview** (status, priority, type, dates, estimated and actual hours, description, tags, notes, sub-blocks, location), **Dependencies** (what it needs first, what it unblocks, add or remove links), **Activity** (history plus journal notes and decisions) and **✦ AI Assist**.
+- **Project resume:** opening a project shows its progress, current phase, the block you last worked on, blockers and waits, the last journal note and a **suggested next action** with ▶ Start and ◎ Focus buttons.
+- **Tree interactions:** click to select, double-click or <kbd>E</kbd> to rename, <kbd>Tab</kbd>/<kbd>N</kbd> to add a child, <kbd>Enter</kbd>/<kbd>S</kbd> to add a sibling (keep typing and pressing Enter to add several), drag a card onto another card to move it inside, or onto its top or bottom edge to place it before or after. Collapse branches with the ⊖ handle or <kbd>Space</kbd>, zoom with <kbd>Ctrl</kbd>+scroll or <kbd>+</kbd>/<kbd>−</kbd>, pan by dragging the background, press <kbd>0</kbd> to fit, use the minimap for large trees, and <kbd>/</kbd> to search and highlight. Arrow keys move through the tree.
+- **Status at a glance:** not started is grey, in progress blue, completed green (and subdued), blocked red, on hold amber; blocks waiting on unfinished prerequisites get a dashed amber outline and a WAITING label. Selecting a block draws its dependency arrows; **Dependencies** in the toolbar shows all of them.
+- **Marking work:** tick the ✓ circle on any card, press <kbd>C</kbd>, use the status buttons in the panel, or switch to the **Outline** (<kbd>L</kbd>) checklist for bulk changes. Completing a block with open sub-blocks asks whether to complete them too. Every change is undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
+- **Quick capture (<kbd>Q</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd>, anywhere):** type a sentence such as “Complete model evaluation tomorrow with high priority”. You review the extracted title, place, priority, deadline and estimate before it is saved. If the place is ambiguous you are asked instead of it guessing; leave the place empty to drop it in the **📥 Inbox** and organize it later.
+- **Focus mode (<kbd>F</kbd>):** one block on screen with its description, prerequisites, steps, a journal note box and completion controls.
+- **Today:** your plan for the day (blocks referenced, never copied), unfinished work from earlier days, overdue and due today, suggested next actions, high priority, the **deadline radar** (next 7 days, blocked, waiting) and local forecasts. <kbd>T</kbd> or ☀ Today adds the selected block to today's plan.
+- **Week:** weekly objectives, a 7-day plan, completed and unfinished work, deadlines and progress per project, plus the optional ✦ Weekly review.
+- **Journal:** record what you accomplished, decisions, problems, solutions tried, next steps and observations, per project and optionally per block, so you can pick a project back up months later.
+- **Nothing is lost by accident:** deleting moves a block or project to **⋯ → Recently deleted** for 30 days, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> restores it with its IDs, children, dependencies, journal and history.
+- **Own your data:** **⋯ → Export data** downloads everything (projects, dependencies, history, journal, plans, weekly goals) as JSON; **Import data** loads an export as copies.
+- **Automatic backups:** a verified SQLite backup at startup and every 24 hours, keeping the newest 14 (configurable).
+- **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30) and each device keeps its own session.
+
+Press <kbd>?</kbd> in the app for every keyboard shortcut.
 
 ## AI and machine learning
 
@@ -28,14 +31,14 @@ Two layers, both designed around one rule: **suggestions never change your data 
 
 | Feature | Where | How it works |
 |---|---|---|
-| **Suggested next actions** | Insights panel | Ranks open, unblocked blocks by deadline urgency, priority, momentum (already in progress), how many blocks it unblocks, project focus and project risk. Every suggestion shows *why* it was ranked. |
-| **Project forecasts** | Insights panel, detail panel | Projects a finish date from your completion pace over the last 14 days (or average pace since start) and compares it with the deadline: *on track*, *at risk* (up to a week late), *off track*, *overdue*. |
-| **Duration estimates** | Detail panel | k-nearest-neighbour regression over TF-IDF text similarity of your completed blocks, falling back to blocks of the same type, then to your overall median. |
-| **Honest evaluation** | Insights panel | The duration model is scored by leave-one-out mean absolute error against a plain-median baseline, and the panel says whether it is actually beating the baseline. Nothing is evaluated until there are at least 5 completed blocks. |
-| **Patterns** | Insights panel | Weekly completion sparkline (8 weeks), most productive weekday, on-time rate, typical time to complete, and in-progress blocks idle for 2+ weeks. |
-| **Tag suggestions and duplicate detection** | New/edit block dialog | As you type, similar existing blocks vote for tags; a near-identical block (cosine similarity ≥ 0.75) shows a duplicate warning. |
-| **Similar blocks** | Detail panel | Related blocks in any project, for reuse and cross-reference. |
-| **Offline quick add** | Toolbar (<kbd>Q</kbd>) | Rule-based parser for `#tags`, `!high` / `!low` / `p1`–`p5`, `today`, `tomorrow`, `friday`, `next week`, `end of month`, `in 3 days`, ISO dates, and `started`. |
+| **Suggested next actions** | Today view, project resume | Ranks open, unblocked blocks by deadline urgency, priority, momentum (already in progress), how many blocks it unblocks, project focus and project risk. Every suggestion shows *why* it was ranked. |
+| **Project forecasts** | Today view, Overview tab | Projects a finish date from your completion pace over the last 14 days (or average pace since start) and compares it with the deadline: *on track*, *at risk* (up to a week late), *off track*, *overdue*. |
+| **Duration estimates** | Overview tab | k-nearest-neighbour regression over TF-IDF text similarity of your completed blocks, falling back to blocks of the same type, then to your overall median. |
+| **Honest evaluation** | `GET /api/insights` | The duration model is scored by leave-one-out mean absolute error against a plain-median baseline, and the panel says whether it is actually beating the baseline. Nothing is evaluated until there are at least 5 completed blocks. |
+| **Patterns** | Today view | Weekly completion sparkline (8 weeks), most productive weekday, on-time rate, typical time to complete, and in-progress blocks idle for 2+ weeks. |
+| **Tag suggestions and duplicate detection** | `GET /api/insights/suggest` | As you type, similar existing blocks vote for tags; a near-identical block (cosine similarity ≥ 0.75) shows a duplicate warning. |
+| **Similar blocks** | Overview tab | Related blocks in any project, for reuse and cross-reference. |
+| **Offline quick capture** | Capture (<kbd>Q</kbd>) | Rule-based parser for `#tags`, `!high` / `!low` / `p1`–`p5`, `today`, `tomorrow`, `friday`, `next week`, `end of month`, `in 3 days`, ISO dates, and `started`. |
 
 **2. AI assistance: optional, opt-in.** Works with either of two providers (`backend/ai.py`), each through its official SDK:
 
@@ -44,12 +47,16 @@ Two layers, both designed around one rule: **suggestions never change your data 
 
 Both use strict structured outputs, so replies always match a JSON schema and re-checked by the server (dates, priorities, parent IDs and focus items must exist in your tracker).
 
-| Feature | Where | What you get |
+The two primary AI operations:
+
+| Operation | Where | What you get |
 |---|---|---|
-| **Smart quick add** | Toolbar (<kbd>Q</kbd>) | One sentence such as “finish chapter 3 of the ML course by next friday, important” becomes a prefilled block, placed under the most fitting existing block. You review it in the normal dialog before saving. Falls back to the offline parser if the AI provider is unavailable. |
-| **AI breakdown** | Detail panel “✦ Break down” (<kbd>B</kbd>) | Proposes 3–8 concrete sub-blocks with estimates, avoiding duplicates of existing children. Edit titles, untick what you don't want, then add the rest in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). |
-| **AI project planner** | “✦ Plan with AI” next to *New project*, or “✦ Plan it fully” in the breakdown dialog | Describe a goal, your starting point, a deadline and the hours you have per week. The AI builds the entire plan: 3–7 phases (milestones) with dates that fit your deadline, 2–7 tasks each with priority, estimate and due date, optional sub-steps, phase-to-phase dependencies, and the main risks. You can rename anything, untick phases, tasks or steps, or leave out all sub-steps, then create it all in one step (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). It can plan a new project or fill in an existing block, skipping what is already there. |
-| **Weekly review** | Insights panel “✦ Weekly review” | A short coaching review from your week's facts: wins, what's stuck, 2–4 focus items picked only from your actual blocks (clickable), one piece of advice and a reflection question. |
+| **Complete project tree generation** (`POST /api/ai/generate-tree`) | **✦ Generate** in the header, or **✦ Plan this branch** for the selected block | Describe the project (optionally a deadline, hours per week and level of detail). The AI returns a validated tree: overview, objectives, phases, milestones, tasks and subtasks with descriptions, priorities, estimates, due dates, dependencies and risks, in execution order. You see a **preview** where you can rename blocks, change their type, untick branches or **regenerate with feedback**. Nothing is saved until you press **Approve and save**, which writes the whole tree in one transaction (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). It never overwrites an existing project; for a branch it adds new blocks and skips what is already there. |
+| **Quick task assignment** (`POST /api/ai/quick-task`) | **＋ Capture** (<kbd>Q</kbd>) | Extracts the title, description, project and parent block, priority, deadline, estimate and explicitly mentioned prerequisites from one sentence. You confirm before saving. When the place is ambiguous it asks a clarification question with candidates instead of guessing. Never creates more than one task. Untick *Understand with AI* (or turn AI off) to use the offline parser. |
+
+**✦ AI Assist tab** (selected block): break into subtasks, improve the description, suggest missing steps, identify blockers, recommend next actions and reorganize the branch into groups. Each returns a proposal you apply or ignore. **✦ Weekly review** (Week view) writes a short review from your week's facts.
+
+Ordinary operations (create, edit, move, complete, delete, priorities, dependencies, notes, planning) never call an AI model.
 
 **Turning AI on, the easy way:** open **More → ✦ AI settings** in the app, paste a Groq key (console.groq.com) or an Anthropic key (console.anthropic.com), and press **Save and test**. You can switch provider (Automatic, Groq, Claude, Off), set a model, and replace or remove keys there at any time. Keys are encrypted in the database with a key derived from `SESSION_SECRET`, are never sent back to the browser (only the last 4 characters are shown) and are excluded from exports. If `SESSION_SECRET` ever changes, the app asks you to enter saved keys again.
 
@@ -196,63 +203,46 @@ Keep the independent copy separate from `/data`, test restoration regularly, and
 ## Technical architecture
 
 ```text
-Browser (HTML/CSS/JavaScript)
-    | JSON over same-origin HTTP
-FastAPI + Pydantic validation
-    | SQLite transactions / foreign keys
-Local SQLite database
+Browser: vanilla ES modules, SVG tree (no build step)
+    | JSON over same-origin HTTP (session cookie + CSRF header)
+FastAPI routers: main.py (core), workspace.py (execution, planning), ai_routes.py (AI)
+    | service layer: db.py (validation, cycle checks), tree.py (progress), tree_builder.py
+SQLite (WAL, foreign keys, transactions)
 ```
 
-- **API:** FastAPI routes and Pydantic request/response validation in `backend/main.py`.
-- **Tree engine:** `backend/tree.py` loads the node table once per request and builds the hierarchy, progress and dependency counts in memory (a constant number of queries instead of several per node). Calculations are iterative, so deep trees never hit recursion limits.
-- **Persistence:** SQLite, with foreign-key enforcement and transactional hierarchy/dependency changes.
-- **UI:** Static, dependency-free frontend in `frontend/`; project workspaces render their existing node hierarchy as an interactive, top-down SVG tree.
-- **Layout:** A deterministic bottom-up subtree-width algorithm centers parents over their descendants and prevents sibling-subtree overlap. Legacy canvas-coordinate fields remain intact for data compatibility but do not determine tree positions.
-- **Authentication:** one configured Argon2id password hash, short-lived server-side sessions, HTTP-only session cookies, an independent CSRF token, and bounded login attempts. Passwords and session secrets never reach frontend JavaScript.
-- **Insights engine:** `backend/insights.py` reads the tree and event history once per request and computes rankings, forecasts, patterns, TF-IDF similarity and duration estimates in memory. It is read-only.
-- **AI assistance:** `backend/ai.py` wraps Groq and Claude structured outputs behind one interface. Endpoints return proposals only; saving goes through the normal node endpoints after user review. Errors (no key, rate limits, refusals, outages) become clear messages, and quick add falls back to the offline parser.
-- **Local-first boundary:** single-password authentication only; no cloud sync, telemetry, or filesystem attachment reads. The only outbound model calls are the opt-in AI features above. Project and aggregation preferences use `disclosure-*` browser storage keys; earlier `orbit-*` preferences migrate on first load.
+- **Data layer:** `backend/db.py` owns the schema, versioned migrations (`PRAGMA user_version`), node insertion, status side effects, event recording and the dependency rules (cycle checks over both `depends_on` and `blocks`, no prerequisites between a block and its own ancestors or descendants, and moves that would create one are refused).
+- **Tree engine:** `backend/tree.py` loads all nodes once per request and computes hierarchy, progress and counts in memory, iteratively, so deep trees never hit recursion limits.
+- **Execution and planning:** `backend/workspace.py` serves dependency detail, activity, project resume, next actions, the journal, daily and weekly plans, weekly goals and capture. No AI.
+- **AI service:** prompts live in `backend/prompts.py`; `backend/ai.py` is the one provider-independent client (Groq or Claude, strict structured outputs) that returns parsed proposals; `backend/tree_builder.py` repairs and validates generated trees (unknown parents, loops, depth, type order, dates, dependency cycles) and persists approved trees in one transaction; `backend/ai_routes.py` exposes the endpoints. The AI never writes to the database: only the approval endpoints do, after the user confirms.
+- **Frontend (`frontend/v2/`):** `core.js` (API, store, optimistic updates with rollback, undo), `tree-layout.mjs` (tidy horizontal layout and orthogonal connectors), `tree-view.js` (SVG rendering with viewport culling, zoom/pan/fit, minimap, drag and drop, inline editing, dependency overlay), `panel.js` (control panel tabs), `views.js` (resume, focus, Today, Week, Journal, outline), `dialogs.js` (generate preview, capture, settings, trash, export/import), `app.js` (sign-in, routing, keyboard).
+- **Performance:** only cards inside the viewport (plus a margin) are drawn, so a 1,135-block project opens in about 40 ms and pans smoothly; updates are applied locally first and synced in the background instead of reloading everything.
+- **Authentication:** one Argon2id password hash, sliding server-side sessions, HTTP-only cookies, an independent CSRF token and bounded login attempts. A strict Content Security Policy (`script-src 'self'; style-src 'self'`) forbids inline scripts and styles.
+- **Insights engine:** `backend/insights.py` computes rankings, forecasts, patterns, TF-IDF similarity and duration estimates in memory. Read-only.
 
 ## Database schema
 
 | Table | Purpose |
 |---|---|
-| `nodes` | Current node state, including self-parent relationship, sibling order, optional canvas coordinates, progress override, dates, tags, notes, metadata, and attachment references. |
-| `dependencies` | Non-hierarchical typed edges: `depends_on`, `blocks`, or `related`. |
-| `events` | Append-only activity history. Node title and event payload are snapshotted; deleting a node nulls its reference but preserves its history. |
+| `nodes` | Hierarchy (self-referencing `parent_id`, sibling `position`), `node_type`, status, priority, dates, `estimate_hours`, `actual_hours`, `completed_at`, progress override, description, tags, notes, metadata. |
+| `dependencies` | Typed edges independent of the hierarchy: `depends_on`, `blocks`, `related`. |
+| `events` | Append-only activity history (creation, status changes, edits, moves, plan additions, deletions with restorable snapshots). |
+| `journal_entries` | Journal notes per project, optionally linked to a block (`accomplished`, `decision`, `problem`, `solution`, `next_step`, `observation`, `note`). |
+| `plan_items` | Daily plan references to existing blocks (`node_id`, `plan_date`, `position`); never copies. |
+| `weekly_goals` | Weekly objectives, optionally linked to a project. |
 
-Important constraints: node IDs are UUIDs; node parent references cascade on subtree deletion; dependency self-edges are rejected; dependency edges are cycle-checked when they represent prerequisite ordering; all timestamps are UTC ISO 8601 strings. A guarded startup migration adds nullable `canvas_x` and `canvas_y` columns to existing databases. Existing nodes and IDs are preserved; their position in the map is derived from hierarchy and sibling order.
-
-### Entity relationship diagram
-
-```text
-                 ┌────────────────────────┐
-                 │         nodes          │
-                 │ id (PK)                │
-                 │ parent_id (FK -> nodes)│─── self-parent tree
-                 └──────────┬─────────────┘
-                      1    / \    1
-                          /   \
-                  0..many     0..many
-                    events   dependencies
-                              (source_id,
-                               target_id)
-```
-
-Dependencies are separate from containment. Each event references a node with `ON DELETE SET NULL`, preserving the event and its title snapshot after node deletion.
+Migrations are additive and versioned: opening a V1 database adds the new columns and tables, backfills `completed_at` from history, and keeps every node, ID, dependency and event. Deleting a block cascades to its plan items, detaches journal entries (kept on the project) and keeps its history.
 
 ### Hierarchy and dependency model
 
-Nodes have unlimited depth and any number of children. Moving a node validates that it cannot become its own ancestor; deletion removes the selected subtree in one transaction and stores a restorable snapshot in its `node.deleted` event. Effective progress is:
+Hierarchy and dependencies are separate concepts. *Project → Development → Model Training* is hierarchy (parent and child). *Model Evaluation depends on Model Training* is a dependency (an edge in `dependencies`). A block cannot depend on its own parent, ancestors, children or descendants, prerequisite cycles are refused (including mixed `depends_on`/`blocks` cycles), and moving a block is refused if it would create such a link.
 
-1. the node's `progress_override`, when set;
-2. otherwise 100% when the node's status is `completed`;
-3. otherwise the average of its children's effective progress (equal-weight, or weighted by child priority), **ignoring cancelled children**;
-4. otherwise 0% for a leaf.
+**Progress** is derived from the structure ("Work items", the default, set in **⋯ → Settings**):
 
-Child completion never automatically changes its parent's status. Dates must use `YYYY-MM-DD`, and a start date cannot be after the due date.
+1. a completed block counts as 100%; cancelled blocks are left out entirely;
+2. a block without (non-cancelled) children is one work item: 0%, or its optional partial percentage;
+3. any other block is the average of its children weighted by how many work items each contains.
 
-Dependency direction is `source_id` depends on `target_id` for `depends_on`; `blocks` and `related` are explicit, distinct edge types. Only prerequisite edges are cycle-checked.
+So a phase with 10 tasks weighs five times more than one with 2, and nothing is counted twice. *Equal* (each child counts the same) and *Weighted by priority* remain available. The server (`backend/tree.py`) and browser (`frontend/v2/progress.mjs`) use the same calculation, covered by tests on both sides.
 
 ## API specification
 
@@ -265,7 +255,7 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `GET /api/auth/session` | Report whether the current server-side session is authenticated. |
 | `POST /api/auth/login` | Verify the configured Argon2id password and create a session. |
 | `POST /api/auth/logout` | Revoke the current session and delete authentication cookies. |
-| `GET /api/nodes?aggregation=equal\|weighted` | Return the complete nested hierarchy with calculated progress. |
+| `GET /api/nodes?aggregation=leaves\|equal\|weighted` | Return the complete nested hierarchy with calculated progress. |
 | `POST /api/nodes` | Create a root or child node. |
 | `GET /api/nodes/{id}` | Read a node and its direct relationships. |
 | `PATCH /api/nodes/{id}` | Update fields, move/reorder the node, or set/clear its progress override. |
@@ -293,60 +283,70 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `POST /api/plans/apply` | Create a reviewed plan in one transaction, either as a new project (`project`) or under an existing block (`parent_id`). At most 400 blocks. |
 | `POST /api/bulk/status` | Set the status of many blocks at once. With `cascade: true`, completing a block also completes its open sub-blocks. Returns each previous status for undo. |
 | `POST /api/nodes/{id}/children` | Create several children at once in one transaction (used to accept a breakdown). |
+| `GET /api/dependencies` | Every dependency edge (for drawing arrows). |
+| `GET /api/nodes/{id}/dependencies` | Prerequisites, dependents and related blocks, whether it is waiting and on what. |
+| `GET /api/nodes/{id}/activity?include_children=` | Events and journal entries for a block, newest first. |
+| `GET /api/projects/{id}/resume` | Project resume: progress, last activity, last active task, current phase, blockers, next action, last journal note. |
+| `GET /api/next-actions` | Ranked open, actionable blocks with reasons. |
+| `GET/POST /api/journal`, `PATCH/DELETE /api/journal/{id}`, `GET /api/projects/{id}/journal` | Project journal. |
+| `GET /api/plan/day`, `POST /api/plan/items`, `DELETE /api/plan/items/{id}`, `POST /api/plan/reorder`, `POST /api/plan/rollover` | Daily plan (references to blocks), carry-over of unfinished items. |
+| `GET /api/plan/week`, `POST/PATCH/DELETE /api/plan/goals` | Weekly plan, objectives and per-project progress. |
+| `POST /api/capture` | Save one captured task (to a parent, or the Inbox), optionally planned for today. No AI. |
+| `POST /api/ai/generate-tree` | Generate a validated project tree proposal. Never saves. |
+| `POST /api/trees/apply` | Save an approved tree (new project or under a block) in one transaction, with dependency validation. |
+| `POST /api/ai/quick-task` | Draft one task from a sentence (AI or offline rules), with clarification when ambiguous. Never saves. |
+| `POST /api/ai/nodes/{id}/assist` | AI Assist actions: `improve_description`, `missing_steps`, `blockers`, `next_actions`, `reorganize`. Never saves. |
+| `POST /api/nodes/{id}/reorganize` | Apply an approved regrouping of a block's children. |
 
 Status values are `not_started`, `in_progress`, `blocked`, `completed`, `paused`, and `cancelled`. Invalid values, missing IDs, invalid parent moves, and dependency cycles return explicit HTTP errors.
 
 ## Frontend component structure
 
 ```text
-frontend/index.html       application shell and accessible controls
-frontend/styles.css       responsive layout and status/progress styling
-frontend/progress-map.css map, nodes, zoom and responsive styles
-frontend/disclosure-theme.css DISCLOSURE dark cinematic brand theme
-frontend/focus.css        focus agenda, actions menu, trash and shortcut dialogs
-frontend/progress-map.js  project selection, SVG tree, rendering and API interactions
-frontend/progress-map-layout.mjs hierarchy validation and deterministic tree layout
+frontend/index.html          application shell, dialogs and accessible controls
+frontend/v2/styles.css       token-based dark and light themes, layout, tree and panel styles
+frontend/v2/core.js          API client, tree store, optimistic updates with rollback, undo, event bus
+frontend/v2/tree-layout.mjs  tidy horizontal tree layout, card sizes per type, orthogonal connectors
+frontend/v2/progress.mjs     client-side progress (same rules as the server)
+frontend/v2/tree-view.js     SVG tree: culling, zoom/pan/fit, minimap, drag and drop, inline add/rename, search
+frontend/v2/panel.js         control panel: Overview, Dependencies, Activity, AI Assist
+frontend/v2/views.js         project resume, focus mode, Today, Week, Journal, outline checklist
+frontend/v2/dialogs.js       AI tree preview, quick capture, AI settings, settings, trash, export/import, shortcuts
+frontend/v2/app.js           sign-in, data loading, project switching, views and keyboard shortcuts
 ```
 
-Each existing root node is treated as an independent project, so current projects remain compatible without IDs or hierarchy rewrites. The selected project opens its own vertical tree, with descendants placed on subsequent levels. Child nodes are progress blocks with customizable names/types and descriptions; adding a child, sibling, or branch reuses the same node table and parent relationship. A new branch is a branch-typed child of the selected node; a sibling is placed beside the selected node under its existing parent.
-
-The DISCLOSURE interface uses a dark cinematic palette, restrained brass accents, and purpose-led copy to keep meaningful goals at the center without turning the workspace into a generic KPI dashboard.
-
-The UI uses SVG rather than React Flow: repository inspection found no React/React Flow dependency or frontend build system. This avoids replacing the existing stack. It provides pan, zoom, fit-to-view, branch collapse/expand, expand/collapse all, search, selected-node centering, drop-to-reparent, sibling reordering, and a detail panel. A bottom-up subtree-width algorithm allocates horizontal space according to each branch and uses consistent vertical levels. Only parent-child containment is drawn; dependency relationships remain separate and are shown in details.
-
-The Undo control reverses recent create, edit, reorder, move, and delete actions during the current page session. Deletion is confirmation-protected; deleted items can also be restored later from **Recently deleted**. Hierarchy and sibling-order changes persist in SQLite across restarts. Existing canvas-coordinate values are preserved but ignored by the deterministic tree layout.
+The UI is vanilla JavaScript ES modules with no build step and no framework, matching the existing stack. Each root block is a project; existing projects open unchanged in the new tree.
 
 ### UI requirements and acceptance criteria
 
-| Requirement | Acceptance criteria | Coverage |
-|---|---|---|
-| Project workspaces | Open each root node as its own project map; switching projects does not mix their nodes. | Implemented |
-| Create and branch | Create multiple children, siblings, or branches from selected blocks; titles and descriptions are editable. | Implemented |
-| Position and structure | Drop onto another node to reparent; drag across a level or use sibling controls to reorder; reject parent cycles and report corrupt stored hierarchies. | Implemented |
-| Progress and activity | Show aggregate progress and status; edit details; inspect timestamps and history. | Implemented |
-| Relationships | Draw containment only; show dependency links separately in the detail panel. | Implemented |
-| Layout and navigation | Layered auto layout, zoom/pan, fit-to-view, collapse/expand, and project-scoped search. | Implemented |
-| Undo and destructive actions | Undo recent map changes, including deletes, in the current page session; require confirmation for subtree deletion; restore deleted subtrees for 30 days. | Implemented |
-| Local-first and compatible data | Keep records in local SQLite; migrate old databases additively without replacing existing nodes. | Implemented |
-| Responsive/accessibility | Responsive canvas/detail layout; keyboard-operable controls, focus styling, reduced-motion and forced-colors support. | Implemented |
-| Very large maps | Virtualize or incrementally render thousands of nodes. | Not implemented; performance not yet certified at that scale |
-| React Flow / ELK | Use existing React Flow setup and ELK layout. | Not present in this repository; SVG and a deterministic layered-tree algorithm are used to preserve the existing architecture |
-
-Interaction feedback is inline for load failures, empty projects/search results, saves, and validation errors. Browser checks cover saved-project rendering, selection/details, branch collapse/expand, fit/centering, and desktop/mobile positioning.
+| Requirement | Coverage |
+|---|---|
+| Existing data intact | Versioned additive migration tested on a V1 database; IDs, nodes, dependencies and events kept. |
+| Meaningful hierarchical tree | Connected tidy layout with orthogonal connectors and per-type card styles; no overlaps (tested up to 2,000+ blocks). |
+| Selection drives the control panel | Click or keyboard selection updates all four tabs. |
+| Create, edit, move, delete | Inline add child/sibling, rename, drag and drop with before/after/inside zones, delete with confirmation and undo. |
+| Dependencies independent of hierarchy, no cycles | Separate table and rules; cycles and ancestor/descendant links refused (API tests). |
+| AI tree generation with preview and approval | Validated proposal, editable preview, regenerate with feedback, single-transaction save. |
+| Quick task assignment | AI or offline extraction, clarification when ambiguous, manual fallback, Inbox. |
+| No AI on ordinary updates | Ordinary endpoints never call a model (tested by making the AI client fail during workspace tests). |
+| Correct progress | Work-item calculation shared by server and browser, documented above and tested. |
+| Large trees | Viewport culling; 1,135-block project opens in ~40 ms. |
+| Authentication and security intact | Same sessions, CSRF and CSP; all existing tests pass. |
 
 ## Development milestones
 
-1. **Core tracker (implemented):** SQLite model, hierarchy/dependency CRUD, cycle checks, state history, progress aggregation, local browser UI.
-2. **Visualization (core implemented):** project-scoped vertical tree, pan/zoom, collapse/expand, deterministic branch layout, selection and details. Alternate graph layouts, explicit dependency arrows, and virtualization of very large expanded trees remain follow-ups.
-3. **Analytics:** planned/actual tracking, time logs, postponements, deadline-change history, deterministic dependency and progress analysis.
-4. **AI assistance (implemented):** editable AI breakdown proposals (Groq or Claude), natural-language quick add and weekly review, all confirmed by the user before anything is saved.
-5. **Custom ML (first models implemented):** next-action ranking, pace forecasts, kNN duration estimates evaluated against a median baseline, pattern mining and tag/duplicate suggestions. Delay prediction and ranking-quality metrics from recommendation acceptance remain follow-ups.
-6. **Advanced intelligence:** critical-path analysis, what-if simulation, adaptive schedule recommendations; recommendations remain user-approved.
+1. **Core tracker:** SQLite model, hierarchy and dependency CRUD, cycle checks, history, progress aggregation. Done.
+2. **V2 workspace:** visual execution tree with a contextual control panel, drag and drop, minimap, culling, themes. Done.
+3. **AI planner:** whole-tree generation with preview and approval, quick task capture, AI Assist actions. Done.
+4. **Execution intelligence:** project resume, focus mode, deadline radar, structural progress, journal. Done.
+5. **Planning:** daily plan, weekly objectives and review, carry-over. Done.
+6. **Next:** critical-path analysis, time tracking against estimates, what-if scheduling; recommendations stay user-approved.
 
 ## Testing strategy
 
-- **Backend unit/API tests (`tests/test_tracker.py`, `tests/test_features.py`):** progress semantics, query-count regression, deep-tree handling, trash/restore, agenda grouping and streaks, export/import round trip, session renewal and multi-device sessions, scheduled backups and pruning, CRUD validation, nested hierarchy serialization, aggregation policies, status/progress history, move-cycle protection, subtree deletion history retention, dependency cycle checks, canvas-coordinate persistence, additive migration, and layout reset.
-- **Frontend checks:** Node layout tests cover empty, deep, uneven, large-sibling, collapsed, malformed, and wide trees; browser smoke tests cover selection/details, pan/zoom, branch controls, centering, and responsive positioning.
-- **Integration checks:** API operations against isolated temporary SQLite databases; verify transactions and event persistence.
-- **AI/ML tests (`tests/test_ai_insights.py`):** tokenizer and TF-IDF, offline quick-add parsing, duration model and its baseline evaluation, forecast risk levels, next-action ranking, patterns, suggestions and duplicates, provider selection, strict-schema generation, and every AI endpoint against fake Claude and Groq clients (prompt contents, effort, fallbacks, output validation, invented IDs rejected, refusals, auth and rate-limit errors, offline fallback).
-- **AI/ML evaluation policy:** compare each model to a deterministic baseline and report task-appropriate metrics (MAE/RMSE, precision/recall/F1, calibration, ranking quality, forecast error, and recommendation acceptance). Do not claim personalization before adequate observations exist.
+Run everything with `make test` (also run by GitHub Actions on every push).
+
+- **Backend (`pytest`, 138 tests):** `test_tracker.py` and `test_features.py` (hierarchy, progress, history, trash, export/import, sessions, backups); `test_v2_data.py` (V1→V2 migration, mixed-kind cycles, parent/child dependency rules, move checks, completion timestamps, effort fields, work-item progress); `test_v2_workspace.py` (dependency detail, activity, resume, journal, daily and weekly plans, rollover, capture and the Inbox, all with the AI client forced to fail to prove no model calls); `test_v2_ai.py` (tree generation repair and validation, approval in one transaction, quick task with clarification, assist actions, invented IDs rejected); `test_ai_insights.py` (local ML and provider handling).
+- **Frontend (`node --test tests/test_v2_frontend.mjs`):** layout correctness and speed on deep and wide trees, connectors, type mapping, progress parity with the server, the shared store, error formatting, module import consistency and the no-inline-styles CSP rule.
+- **Browser checks (Playwright, run during development):** sign-in, keyboard navigation, inline add/rename, complete and undo, dependency linking, journal entries, drag and drop, search, outline bulk marking, focus mode, capture, Today/Week/Journal, real Groq tree generation and AI Assist, a 1,135-block project, and dark, light and phone layouts.
+

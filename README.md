@@ -21,7 +21,7 @@ A private, single-owner workspace for planning and executing personal projects. 
 - **Automatic backups:** a verified SQLite backup at startup and every 24 hours, keeping the newest 14 (configurable).
 - **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30) and each device keeps its own session.
 
-Press <kbd>?</kbd> in the app for every keyboard shortcut.
+Press <kbd>?</kbd> in the app for every keyboard shortcut. The complete user manual (setup, every feature, a daily routine and troubleshooting) is in the app under **⋯ → User manual (PDF)**, and at [`frontend/manual/DISCLOSURE-User-Manual.pdf`](frontend/manual/DISCLOSURE-User-Manual.pdf).
 
 ## AI and machine learning
 
@@ -58,11 +58,22 @@ The two primary AI operations:
 
 Ordinary operations (create, edit, move, complete, delete, priorities, dependencies, notes, planning) never call an AI model.
 
+**Claude first, Groq as backup, manual always.** In *Automatic* mode Claude answers every AI request. If Claude fails (outage, rate limit, rejected or expired key) and a Groq key is saved, Groq answers that request instead and the app says so. If no AI can answer, or AI is off, every AI feature has a manual path that does the same job:
+
+| AI feature | Manual path (no AI) |
+|---|---|
+| ✦ Generate / ✦ Plan this branch | **✎ Write an outline**: type the plan as an indented list (markers `!high`, `!low`, `p1`–`p5`, `3h`, `2027-01-15`). It gets the same preview, editing and one-step save. The dialog opens on the outline automatically when AI is off, and offers it whenever an AI request fails. |
+| Quick capture | The offline parser reads dates, priorities, estimates and `#tags`; you review and edit every field before saving. |
+| AI Assist: break into subtasks, missing steps | **Manual tools → Add sub-blocks**: one per line, indent to nest. |
+| AI Assist: next actions, blockers | **Manual tools** lists the branch's actionable blocks (in progress, overdue, nearest deadline, priority) and everything blocked, waiting, overdue or on hold, computed from your data. |
+| AI Assist: improve description, reorganize | **Edit description** jumps to the field; drag and drop or *Move to…* reorganizes. |
+| Weekly review | An offline review built from the same facts: wins, what needs attention, focus items, advice and a reflection question. |
+
 **Turning AI on, the easy way:** open **More → ✦ AI settings** in the app, paste a Groq key (console.groq.com) or an Anthropic key (console.anthropic.com), and press **Save and test**. You can switch provider (Automatic, Groq, Claude, Off), set a model, and replace or remove keys there at any time. Keys are encrypted in the database with a key derived from `SESSION_SECRET`, are never sent back to the browser (only the last 4 characters are shown) and are excluded from exports. If `SESSION_SECRET` ever changes, the app asks you to enter saved keys again.
 
 **Or on the server:** set `GROQ_API_KEY` or `ANTHROPIC_API_KEY` (Railway: *Variables*; locally: `.env` or your shell). On your own computer you can instead sign in with `ant auth login` and set `DISCLOSURE_AI=on`. Keys and choices saved in the app take priority over these variables; removing them in the app falls back to the variables.
 
-If both providers have keys, Automatic uses Claude; choose Groq in AI settings (or set `DISCLOSURE_AI_PROVIDER=groq`) to prefer Groq. Without a key, AI buttons are disabled with an explanation and everything else works. `DISCLOSURE_AI=off` on the server turns AI off even with a key (it overrides the in-app setting), and `DISCLOSURE_AI_MODEL` changes the model (a Claude model ID is ignored while Groq is active, and the other way round). Claude requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
+If both providers have keys, Automatic uses Claude with Groq as its backup; choosing Claude or Groq explicitly in AI settings (or `DISCLOSURE_AI_PROVIDER`) uses only that provider, with no backup. Without a key, the AI buttons switch to their manual paths and everything else works. `DISCLOSURE_AI=off` on the server turns AI off even with a key (it overrides the in-app setting), and `DISCLOSURE_AI_MODEL` changes the model (a Claude model ID is ignored while Groq is active, and the other way round). Claude requests use the server-side refusal fallback, so a declined request is retried on a fallback model automatically.
 
 **Privacy and cost:** only what a feature needs is sent: block titles, descriptions, statuses, dates and paths (and, for the weekly review, a summary of the week's activity). **Notes are never sent.** Each action is one API request billed to your Groq or Anthropic account; the weekly review and breakdown are the largest, and quick add uses low effort to stay cheap and fast.
 
@@ -308,6 +319,7 @@ frontend/v2/styles.css       token-based dark and light themes, layout, tree and
 frontend/v2/core.js          API client, tree store, optimistic updates with rollback, undo, event bus
 frontend/v2/tree-layout.mjs  tidy horizontal tree layout, card sizes per type, orthogonal connectors
 frontend/v2/progress.mjs     client-side progress (same rules as the server)
+frontend/v2/outline.mjs      manual tree building: indented outline to a typed tree (no AI)
 frontend/v2/tree-view.js     SVG tree: culling, zoom/pan/fit, minimap, drag and drop, inline add/rename, search
 frontend/v2/panel.js         control panel: Overview, Dependencies, Activity, AI Assist
 frontend/v2/views.js         project resume, focus mode, Today, Week, Journal, outline checklist
@@ -346,7 +358,7 @@ The UI is vanilla JavaScript ES modules with no build step and no framework, mat
 
 Run everything with `make test` (also run by GitHub Actions on every push).
 
-- **Backend (`pytest`, 138 tests):** `test_tracker.py` and `test_features.py` (hierarchy, progress, history, trash, export/import, sessions, backups); `test_v2_data.py` (V1→V2 migration, mixed-kind cycles, parent/child dependency rules, move checks, completion timestamps, effort fields, work-item progress); `test_v2_workspace.py` (dependency detail, activity, resume, journal, daily and weekly plans, rollover, capture and the Inbox, all with the AI client forced to fail to prove no model calls); `test_v2_ai.py` (tree generation repair and validation, approval in one transaction, quick task with clarification, assist actions, invented IDs rejected); `test_ai_insights.py` (local ML and provider handling).
+- **Backend (`pytest`, 145 tests):** `test_tracker.py` and `test_features.py` (hierarchy, progress, history, trash, export/import, sessions, backups); `test_v2_data.py` (V1→V2 migration, mixed-kind cycles, parent/child dependency rules, move checks, completion timestamps, effort fields, work-item progress); `test_v2_workspace.py` (dependency detail, activity, resume, journal, daily and weekly plans, rollover, capture and the Inbox, all with the AI client forced to fail to prove no model calls); `test_v2_ai.py` (tree generation repair and validation, approval in one transaction, quick task with clarification, assist actions, invented IDs rejected); `test_ai_insights.py` (local ML and provider handling); `test_ai_fallback.py` (Claude first with Groq as backup, both failing, no backup for refusals or an explicit provider, offline weekly review).
 - **Frontend (`node --test tests/test_v2_frontend.mjs`):** layout correctness and speed on deep and wide trees, connectors, type mapping, progress parity with the server, the shared store, error formatting, module import consistency and the no-inline-styles CSP rule.
 - **Browser checks (Playwright, run during development):** sign-in, keyboard navigation, inline add/rename, complete and undo, dependency linking, journal entries, drag and drop, search, outline bulk marking, focus mode, capture, Today/Week/Journal, real Groq tree generation and AI Assist, a 1,135-block project, and dark, light and phone layouts.
 

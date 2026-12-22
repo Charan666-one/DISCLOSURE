@@ -174,7 +174,7 @@ export async function renderWeek(shift = 0) {
     const today = localToday();
     root.innerHTML = `
       <header class="view-head"><div><p class="eyebrow">WEEK OF ${escapeHtml(shortDate(data.week_start).toUpperCase())} – ${escapeHtml(shortDate(data.week_end).toUpperCase())}</p><h1>This week</h1></div>
-        <div class="view-actions"><button type="button" class="button quiet" data-week="-1" aria-label="Previous week">‹</button><button type="button" class="button quiet" data-week="0">This week</button><button type="button" class="button quiet" data-week="1" aria-label="Next week">›</button><button type="button" class="button ai" data-review${state.ai.enabled ? "" : ` disabled title="${escapeHtml(state.ai.reason)}"`}>✦ Weekly review</button></div></header>
+        <div class="view-actions"><button type="button" class="button quiet" data-week="-1" aria-label="Previous week">‹</button><button type="button" class="button quiet" data-week="0">This week</button><button type="button" class="button quiet" data-week="1" aria-label="Next week">›</button><button type="button" class="button ai" data-review title="${escapeHtml(state.ai.enabled ? `Written by ${state.ai.label}` : "AI is off: an offline review built from your data")}">${state.ai.enabled ? "✦ Weekly review" : "Weekly review"}</button></div></header>
       <div class="week-top">
         <section class="plan-section objectives"><h3>Weekly objectives <span class="count">${data.goals.filter((goal) => goal.done).length}/${data.goals.length}</span></h3>
           <ul class="goal-list">${data.goals.map((goal) => `<li class="${goal.done ? "done" : ""}"><button type="button" class="tick-mini${goal.done ? " on" : ""}" data-goal-toggle="${escapeHtml(goal.id)}" data-done="${goal.done}" aria-label="Toggle objective"></button><span>${escapeHtml(goal.title)}</span>${goal.project_id && node(goal.project_id) ? `<small>${escapeHtml(node(goal.project_id).title)}</small>` : ""}<button type="button" class="icon-button" data-goal-delete="${escapeHtml(goal.id)}" aria-label="Delete objective">×</button></li>`).join("")}</ul>
@@ -196,12 +196,15 @@ export async function renderWeek(shift = 0) {
 async function openReview() {
   const dialog = $("#review-dialog");
   const body = $("#review-body");
-  body.innerHTML = `<p class="thinking">✦ ${escapeHtml(state.ai.label)} is reading your week…</p>`;
+  body.innerHTML = `<p class="thinking">${state.ai.enabled ? `✦ ${escapeHtml(state.ai.label)} is reading your week…` : "Summarizing your week…"}</p>`;
   dialog.showModal();
   try {
-    const review = await request("/ai/review", { method: "POST", body: { today: localToday(), tz_offset: tzOffset() } });
+    const review = await request("/ai/review", { method: "POST", body: { today: localToday(), tz_offset: tzOffset(), use_ai: state.ai.enabled } });
+    const origin = review.source === "ai"
+      ? `<p class="muted small">✦ Written by ${escapeHtml(review.provider)}${review.notice ? ` · ${escapeHtml(review.notice)}` : ""}</p>`
+      : `<p class="muted small">Offline review built from your own data${review.notice ? ` · ${escapeHtml(review.notice)}` : " (no AI)"}</p>`;
     const list = (items, empty) => items.length ? `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : `<p class="muted">${empty}</p>`;
-    body.innerHTML = `<p class="review-headline">${escapeHtml(review.headline)}</p><h3>Wins</h3>${list(review.wins, "No completions yet.")}<h3>Needs attention</h3>${list(review.stuck, "Nothing stuck.")}<h3>Focus next</h3>${review.focus.map((item) => `<button type="button" class="review-focus" data-open="${escapeHtml(item.node_id)}" data-project="${escapeHtml(item.project_id)}">${escapeHtml(item.title)}<small>${escapeHtml(item.why)}</small></button>`).join("") || '<p class="muted">No focus items.</p>'}${review.advice ? `<h3>Advice</h3><p>${escapeHtml(review.advice)}</p>` : ""}${review.reflection_question ? `<p class="review-question">${escapeHtml(review.reflection_question)}</p>` : ""}`;
+    body.innerHTML = `<p class="review-headline">${escapeHtml(review.headline)}</p><h3>Wins</h3>${list(review.wins, "No completions yet.")}<h3>Needs attention</h3>${list(review.stuck, "Nothing stuck.")}<h3>Focus next</h3>${review.focus.map((item) => `<button type="button" class="review-focus" data-open="${escapeHtml(item.node_id)}" data-project="${escapeHtml(item.project_id)}">${escapeHtml(item.title)}<small>${escapeHtml(item.why)}</small></button>`).join("") || '<p class="muted">No focus items.</p>'}${review.advice ? `<h3>Advice</h3><p>${escapeHtml(review.advice)}</p>` : ""}${review.reflection_question ? `<p class="review-question">${escapeHtml(review.reflection_question)}</p>` : ""}${origin}`;
   } catch (error) {
     body.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`;
   }

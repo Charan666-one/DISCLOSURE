@@ -78,11 +78,14 @@ async function loadAiStatus() {
 }
 
 function applyAi(status) {
-  state.ai = { enabled: Boolean(status.enabled), reason: status.reason || "", label: status.label || "AI", model: status.model };
+  state.ai = { enabled: Boolean(status.enabled), reason: status.reason || "", label: status.label || "AI", model: status.model, backup: status.backup || null };
   for (const button of $$("[data-needs-ai]")) {
     button.disabled = !state.ai.enabled;
     button.title = state.ai.enabled ? `${state.ai.label} · ${state.ai.model}` : `AI is off: ${state.ai.reason}`;
   }
+  // Every AI entry point also has a manual path, so these stay usable when AI is off.
+  const empty = $("#empty-generate");
+  if (empty) empty.textContent = state.ai.enabled ? "✦ Generate with AI" : "✎ Build from an outline";
   emit("ai-status-applied");
 }
 
@@ -94,6 +97,7 @@ async function refresh({ initial = false } = {}) {
     try {
       const [roots, dependencies] = await Promise.all([request(`/nodes?aggregation=${state.mode}`), request("/dependencies")]);
       const keepSelection = state.selectedId;
+      const previousProject = state.projectId;
       setRoots(roots);
       state.dependencies = dependencies;
       recompute();
@@ -106,6 +110,8 @@ async function refresh({ initial = false } = {}) {
       tree.scheduleRender();
       if (initial) panel.renderPanel(); else panel.refreshPanel();
       if (state.workspaceMode === "outline") views.renderOutline();
+      // The open project can change here (it was deleted, or undone): refresh its summary strip too.
+      if (!initial && state.projectId !== previousProject) views.loadResume();
       updateStats();
     } catch (error) {
       if (error.status !== 401) toast(error.message);
@@ -314,7 +320,7 @@ function onKeydown(event) {
     case "Delete": case "Backspace": if (id) { handled(); tree.deleteNode(id); } break;
     case "f": if (id) { handled(); views.openFocus(id); } break;
     case "t": if (id && parentId(id)) { handled(); views.planToday(id); } break;
-    case "b": if (id && state.ai.enabled) { handled(); panel.setTab("assist"); requestAnimationFrame(() => $('[data-assist="breakdown"]')?.click()); } break;
+    case "b": if (id) { handled(); panel.setTab("assist"); requestAnimationFrame(() => (state.ai.enabled ? $('[data-assist="breakdown"]') : $("#manual-subtasks"))?.[state.ai.enabled ? "click" : "focus"]()); } break;
     case "/": handled(); $("#tree-search").focus(); break;
     case "0": handled(); tree.fit(); break;
     case "+": case "=": handled(); tree.zoomBy(1.2); break;
@@ -384,6 +390,7 @@ function install() {
   });
   document.addEventListener("click", (event) => { if (!event.target.closest("#more-menu")) menu.classList.add("hidden"); });
   menu.addEventListener("click", (event) => {
+    if (event.target.closest("a")) { menu.classList.add("hidden"); return; }
     const action = event.target.closest("[data-menu]")?.dataset.menu;
     if (!action) return;
     menu.classList.add("hidden");

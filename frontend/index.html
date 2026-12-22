@@ -41,7 +41,7 @@
         <div class="topbar-actions">
           <div id="header-stats" class="header-stats"></div>
           <button id="capture-button" type="button" class="button capture" title="Quick capture (Q)">＋ Capture <kbd>Q</kbd></button>
-          <button id="generate-button" type="button" class="button ai" data-needs-ai disabled>✦ Generate</button>
+          <button id="generate-button" type="button" class="button ai" title="Build a project tree with AI, or from your own outline">✦ Generate</button>
           <div class="menu-wrap">
             <button id="more-button" type="button" class="icon-button" aria-haspopup="true" aria-expanded="false" aria-label="More">⋯</button>
             <div id="more-menu" class="menu hidden" role="menu">
@@ -51,6 +51,7 @@
               <button type="button" role="menuitem" data-menu="export">Export data</button>
               <button type="button" role="menuitem" data-menu="import">Import data…</button>
               <button type="button" role="menuitem" data-menu="shortcuts">Keyboard shortcuts <kbd>?</kbd></button>
+              <a role="menuitem" class="menu-link" href="/static/manual/DISCLOSURE-User-Manual.pdf" target="_blank" rel="noopener">User manual (PDF)</a>
               <hr>
               <button type="button" role="menuitem" data-menu="signout">Sign out</button>
             </div>
@@ -77,7 +78,7 @@
                   <button type="button" class="chip-button" data-tool="expand" title="Expand everything">Expand</button>
                   <button type="button" class="chip-button" data-tool="deps" aria-pressed="false" title="Show every dependency">Dependencies</button>
                 </span>
-                <button type="button" class="chip-button ai" data-tool="plan-branch" data-needs-ai disabled>✦ Plan this branch</button>
+                <button type="button" class="chip-button ai" data-tool="plan-branch" title="Add a sub-tree here with AI or from an outline">✦ Plan this branch</button>
                 <button id="mode-toggle" type="button" class="chip-button" aria-pressed="false" title="Tree or outline (L)">☰ Outline</button>
               </div>
             </div>
@@ -109,7 +110,7 @@
                 <p class="eyebrow">NO PROJECT YET</p>
                 <h2>Start your first project</h2>
                 <p class="muted">Describe what you want to build and let AI draft the full execution tree, or start from an empty project.</p>
-                <div class="row"><button id="empty-generate" type="button" class="button ai" data-needs-ai disabled>✦ Generate with AI</button><button id="empty-new" type="button" class="button">Empty project</button></div>
+                <div class="row"><button id="empty-generate" type="button" class="button ai">✦ Generate with AI</button><button id="empty-new" type="button" class="button">Empty project</button></div>
               </div>
             </div>
             <div id="outline-view" class="outline-view hidden"></div>
@@ -132,16 +133,28 @@
     <dialog id="generate-dialog" class="dialog wide" aria-labelledby="generate-heading">
       <header class="dialog-head"><h2 id="generate-heading">Generate a project with AI</h2><button type="button" class="icon-button" data-close aria-label="Close">×</button></header>
       <form id="generate-form" class="dialog-body">
-        <label class="field-label" for="generate-description">What do you want to accomplish?</label>
-        <textarea id="generate-description" name="description" rows="4" maxlength="4000" required placeholder="e.g. Build an AI-powered forest fire detection application using machine learning, with a FastAPI backend and a web dashboard."></textarea>
+        <div class="segmented gen-modes" role="tablist" aria-label="How to build the tree">
+          <button type="button" class="seg" role="tab" data-gen-mode="ai">✦ With AI</button>
+          <button type="button" class="seg" role="tab" data-gen-mode="outline">✎ Write an outline</button>
+        </div>
+        <p id="generate-ai-off" class="banner hidden"></p>
+        <div class="gen-ai-only">
+          <label class="field-label" for="generate-description">What do you want to accomplish?</label>
+          <textarea id="generate-description" name="description" rows="4" maxlength="4000" placeholder="e.g. Build an AI-powered forest fire detection application using machine learning, with a FastAPI backend and a web dashboard."></textarea>
+        </div>
+        <div class="gen-outline-only hidden">
+          <label class="field-label" for="generate-outline">Outline <span class="muted">one block per line; indent to nest</span></label>
+          <textarea id="generate-outline" name="outline" rows="10" maxlength="20000" spellcheck="false" class="mono" placeholder="Research&#10;  Read papers !high 3h&#10;  Collect dataset 2027-01-15&#10;Build&#10;  Train model&#10;    Tune learning rate 1.5h&#10;Deploy"></textarea>
+          <p class="muted small">Indent with spaces, tabs or “-” bullets. Optional markers: <code>!high</code>, <code>!low</code> or <code>p1</code>–<code>p5</code> for priority, <code>3h</code> for an estimate, a date like <code>2027-01-15</code> for a deadline. Top lines become phases, then tasks and subtasks.</p>
+        </div>
         <div class="field-grid">
-          <label id="generate-title-field"><span class="field-label">Project name <span class="muted">optional</span></span><input name="title" maxlength="300"></label>
-          <label><span class="field-label">Level of detail</span><select name="detail"><option value="compact">Compact (≈20 blocks)</option><option value="standard" selected>Standard (≈40)</option><option value="detailed">Detailed (≈80)</option></select></label>
+          <label id="generate-title-field"><span class="field-label">Project name <span class="muted gen-ai-only">optional</span></span><input name="title" maxlength="300"></label>
+          <label class="gen-ai-only"><span class="field-label">Level of detail</span><select name="detail"><option value="compact">Compact (≈20 blocks)</option><option value="standard" selected>Standard (≈40)</option><option value="detailed">Detailed (≈80)</option></select></label>
           <label><span class="field-label">Start</span><input type="date" name="start_date"></label>
           <label><span class="field-label">Deadline <span class="muted">optional</span></span><input type="date" name="due_date"></label>
-          <label><span class="field-label">Hours per week <span class="muted">optional</span></span><input type="number" name="hours_per_week" min="1" max="168" step="1"></label>
+          <label class="gen-ai-only"><span class="field-label">Hours per week <span class="muted">optional</span></span><input type="number" name="hours_per_week" min="1" max="168" step="1"></label>
         </div>
-        <div class="dialog-actions"><span id="generate-provider" class="muted small"></span><button type="submit" class="button ai">✦ Generate tree</button></div>
+        <div class="dialog-actions"><span id="generate-provider" class="muted small"></span><button type="submit" id="generate-submit" class="button ai">✦ Generate tree</button></div>
       </form>
       <div id="generate-wait" class="dialog-body hidden"><p id="generate-wait-text" class="thinking"></p></div>
       <div id="generate-preview" class="dialog-body hidden">

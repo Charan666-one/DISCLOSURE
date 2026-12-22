@@ -1784,6 +1784,7 @@ def ai_status() -> dict[str, Any]:
         "provider": settings["provider"] if settings["enabled"] else None,
         "label": settings["label"] if settings["enabled"] else None,
         "model": settings["model"] if settings["enabled"] else None,
+        "backup": settings["backup_label"],
         "reason": settings["reason"],
     }
 
@@ -1815,7 +1816,7 @@ def assist_parse(payload: QuickAddPayload) -> dict[str, Any]:
     if payload.use_ai and settings["enabled"]:
         try:
             draft = ai.parse_quick_add(payload.text, current, candidates)
-            return {"source": "ai", "provider": settings["label"], "notice": None, "draft": draft}
+            return {"source": "ai", "provider": ai.served()["label"], "notice": ai.served()["notice"], "draft": draft}
         except ai.AIError as exc:
             notice = f"{exc.detail}. Used the offline parser instead."
     draft = parse_quick_add(payload.text, current)
@@ -1851,6 +1852,7 @@ def ai_breakdown(node_id: str, payload: BreakdownPayload) -> dict[str, Any]:
 class ReviewPayload(BaseModel):
     today: str | None = Field(default=None, max_length=10)
     tz_offset: int = Field(default=0, ge=-840, le=840)
+    use_ai: bool = True
 
 
 @app.post("/api/ai/review")
@@ -1916,13 +1918,57 @@ def ai_review(payload: ReviewPayload) -> dict[str, Any]:
         "candidates": candidate_lines,
         "candidate_ids": candidates,
     }
-    try:
-        review = ai.weekly_review(facts, current)
-    except ai.AIError as exc:
-        raise _ai_failure(exc) from exc
+    settings = ai.ai_settings()
+    review = None
+    notice = None
+    if payload.use_ai and settings["enabled"]:
+        try:
+            review = ai.weekly_review(facts, current)
+            review.update(source="ai", provider=ai.served()["label"], notice=ai.served()["notice"])
+        except ai.AIError as exc:
+            notice = f"{exc.detail}. Showing the offline review instead."
+    if review is None:
+        review = _offline_review(facts, overview["next_actions"], counts)
+        review.update(source="rules", provider=None, notice=notice)
     for item in review["focus"]:
         item["project_id"] = tree.project_of(item["node_id"])
     return review
+
+
+def _offline_review(facts: dict[str, Any], next_actions: list[dict[str, Any]], counts: Counter) -> dict[str, Any]:
+    """A weekly review built from the same facts without any AI: used when AI is off or fails."""
+    done = len(facts["completed"])
+    overdue, blocked, stale = facts["overdue"], facts["blocked"], facts["stale"]
+    attention = len(overdue) + len(blocked)
+    if done and not attention:
+        headline = f"{done} block{'s' if done != 1 else ''} completed this week and nothing overdue or blocked."
+    elif done:
+        headline = f"{done} block{'s' if done != 1 else ''} completed this week; {attention} need{'s' if attention == 1 else ''} attention."
+    elif sum(counts.values()):
+        headline = f"No completions this week yet, but {sum(counts.values())} recorded actions. Pick one block to finish."
+    else:
+        headline = "A quiet week: nothing recorded yet. Start with one small block."
+    focus = [{"node_id": item["id"], "title": item["title"], "why": ", ".join(item["reasons"]) or "ranked by urgency and priority"}
+             for item in next_actions[:3]]
+    if overdue:
+        advice = "Clear or reschedule the overdue blocks first, so your deadlines reflect what is really possible."
+    elif blocked:
+        advice = "Unblock one blocked block before starting anything new: note what it is waiting for in its journal."
+    elif stale:
+        advice = "Some work has been idle for weeks: finish it, split it smaller, or put it on hold."
+    else:
+        advice = "Keep the momentum: plan tomorrow's first block today."
+    questions = ["What slowed you down most this week, and how can you avoid it next week?",
+                 "Which completed block mattered most, and why?",
+                 "What is one thing you can drop or delegate next week?"]
+    return {
+        "headline": headline,
+        "wins": facts["completed"][:8],
+        "stuck": (overdue + [f"{item} - blocked" for item in blocked] + stale)[:8],
+        "focus": focus,
+        "advice": advice,
+        "reflection_question": questions[date.today().isocalendar()[1] % len(questions)],
+    }
 
 
 class PlanRequest(BaseModel):

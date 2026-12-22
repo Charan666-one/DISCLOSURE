@@ -220,6 +220,8 @@ textarea { resize: vertical; }
 .menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 5px; min-width: 210px; display: grid; }
 .menu button { text-align: left; border: 0; background: none; padding: 7px 10px; border-radius: 6px; display: flex; justify-content: space-between; }
 .menu button:hover { background: var(--surface-2); }
+.menu .menu-link { padding: 7px 10px; border-radius: 6px; color: inherit; text-decoration: none; font-size: inherit; }
+.menu .menu-link:hover { background: var(--surface-2); }
 
 /* ------------------------------------------------------------ workspace */
 .workspace { display: flex; flex-direction: column; min-height: 0; }
@@ -644,3 +646,18 @@ body.focus-mode .app { filter: blur(1px); }
   .view { padding: 16px 14px 50px; }
   .stat-row { flex-wrap: wrap; }
 }
+
+/* ------------------------------------------------------------ manual (no-AI) paths */
+.gen-modes { margin-bottom: 12px; }
+.gen-modes .seg { padding: 6px 12px; font-size: 13px; }
+.gen-modes .seg.on { border-color: var(--accent); background: var(--accent-soft); }
+.gen-modes .seg:disabled { opacity: 0.55; cursor: not-allowed; }
+textarea.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.5; tab-size: 2; }
+.manual-tools { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.manual-tools > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.manual-tools h4 { margin: 14px 0 6px; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.manual-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.manual-list li { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.manual-list .child-link { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.manual-list small { color: var(--muted); white-space: nowrap; }
+.manual-row { display: flex; gap: 8px; margin-top: 6px; }

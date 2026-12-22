@@ -181,3 +181,47 @@ test("the app shell never lays out by grid rows, so hidden panels cannot collaps
     assert.doesNotMatch(rule[2], /grid-template-rows/, `${selector} has no grid rows`);
   }
 });
+
+// ---------------------------------------------------------------- manual outline (no AI)
+import { outlineStats, parseLine, parseOutline, typeForDepth } from "../frontend/v2/outline.mjs";
+
+test("an indented outline becomes a typed tree with markers parsed", () => {
+  const { nodes, levels, warnings } = parseOutline(`
+# comments and blank lines are ignored
+Research
+  - Read papers !high 3h
+  - Collect dataset 2027-01-15
+Build
+\tTrain model p4
+\t\tTune learning rate ~1.5h
+Deploy
+`);
+  assert.equal(levels, 3);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(nodes.map((item) => [item.title, item.type]), [["Research", "phase"], ["Build", "phase"], ["Deploy", "phase"]]);
+  const [papers, dataset] = nodes[0].children;
+  assert.deepEqual([papers.title, papers.type, papers.priority, papers.estimate_hours], ["Read papers", "task", 5, 3]);
+  assert.deepEqual([dataset.title, dataset.due_date], ["Collect dataset", "2027-01-15"]);
+  const tune = nodes[1].children[0].children[0];
+  assert.deepEqual([nodes[1].children[0].priority, tune.title, tune.type, tune.estimate_hours], [4, "Tune learning rate", "subtask", 1.5]);
+  const refs = new Set();
+  const walk = (items) => items.forEach((item) => { refs.add(item.ref); assert.deepEqual(item.depends_on, []); walk(item.children); });
+  walk(nodes);
+  assert.equal(refs.size, 7, "every block gets a unique ref");
+  assert.deepEqual(outlineStats(nodes), { by_type: { phase: 3, task: 3, subtask: 1 }, dependencies: 0, estimate_hours: 4.5 });
+});
+
+test("outline depth maps to types and uneven indentation still nests sensibly", () => {
+  assert.equal(typeForDepth(0, 1), "task");
+  assert.deepEqual([0, 1].map((depth) => typeForDepth(depth, 2)), ["phase", "task"]);
+  assert.deepEqual([0, 1, 2, 3, 5].map((depth) => typeForDepth(depth, 5)), ["phase", "milestone", "task", "subtask", "subtask"]);
+  const { nodes } = parseOutline("A\n     B\n   C\nD");
+  assert.deepEqual(nodes.map((item) => item.title), ["A", "D"]);
+  assert.deepEqual(nodes[0].children.map((item) => item.title), ["B", "C"], "C is less indented than B but still under A");
+  assert.equal(parseOutline("only one\nand two").nodes.every((item) => item.type === "task"), true);
+  assert.equal(parseOutline("   \n# nothing").nodes.length, 0);
+  assert.deepEqual(parseLine("Ship v2 !low"), { title: "Ship v2", priority: 1, estimate_hours: null, due_date: null });
+  const many = parseOutline(Array.from({ length: 205 }, (_, index) => `Line ${index}`).join("\n"));
+  assert.equal(many.nodes.length, 200);
+  assert.equal(many.warnings.length, 1);
+});

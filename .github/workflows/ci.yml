@@ -24,5 +24,5 @@ jobs:
         run: python -m pytest -q
       - name: Frontend tests
         run: |
-          node --check frontend/progress-map.js
-          node --test tests/test_progress_map_layout.mjs
+          for file in frontend/v2/*.js frontend/v2/*.mjs; do node --check "$file"; done
+          node --test tests/test_v2_frontend.mjs

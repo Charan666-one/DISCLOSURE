@@ -1,0 +1,173 @@
+// Pure frontend modules: tree layout and client-side progress (run with node --test).
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { computeProgress } from "../frontend/v2/progress.mjs";
+import { connectorPath, intersects, layoutTree, visualType } from "../frontend/v2/tree-layout.mjs";
+
+const n = (id, children = [], extra = {}) => ({ id, children, status: "not_started", priority: 3, progress_override: null, node_type: "task", ...extra });
+
+function overlaps(positions) {
+  const items = [...positions.entries()];
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const [, a] = items[i];
+      const [, b] = items[j];
+      if (a.depth === b.depth && intersects(a, b)) return [items[i][0], items[j][0]];
+    }
+  }
+  return null;
+}
+
+test("layout places depth in columns and centres parents on children", () => {
+  const root = n("p", [n("a", [n("a1"), n("a2")]), n("b")], { node_type: "project" });
+  const { positions, edges, order } = layoutTree(root, { column: 300 });
+  assert.deepEqual(order, ["p", "a", "a1", "a2", "b"]);
+  assert.equal(edges.length, 4);
+  assert.equal(positions.get("a").x, 300);
+  assert.equal(positions.get("a1").x, 600);
+  const a = positions.get("a");
+  const centre = (positions.get("a1").y + positions.get("a1").h / 2 + positions.get("a2").y + positions.get("a2").h / 2) / 2;
+  assert.ok(Math.abs(a.y + a.h / 2 - centre) < 0.01);
+  assert.ok(positions.get("b").y > positions.get("a2").y);
+});
+
+test("layout never overlaps blocks of different heights in a column", () => {
+  // Phases (tall) with single small subtasks used to collide when centred.
+  const phases = Array.from({ length: 12 }, (_, i) => n(`ph${i}`, [n(`s${i}`, [], { node_type: "subtask" })], { node_type: "phase" }));
+  const root = n("p", phases, { node_type: "project" });
+  const { positions } = layoutTree(root);
+  assert.equal(overlaps(positions), null);
+});
+
+test("collapsed branches hide their children", () => {
+  const root = n("p", [n("a", [n("a1")]), n("b")]);
+  const { positions, order } = layoutTree(root, { isCollapsed: (id) => id === "a" });
+  assert.deepEqual(order, ["p", "a", "b"]);
+  assert.equal(positions.has("a1"), false);
+});
+
+test("layout handles a deep chain and a 2000-node tree quickly", () => {
+  let deep = n("leaf");
+  for (let i = 0; i < 3000; i += 1) deep = n(`d${i}`, [deep]);
+  assert.equal(layoutTree(deep).positions.size, 3001);
+
+  const wide = n("p", Array.from({ length: 40 }, (_, i) => n(`ph${i}`, Array.from({ length: 10 }, (_, j) => n(`t${i}-${j}`, Array.from({ length: 4 }, (_, k) => n(`s${i}-${j}-${k}`)))))));
+  const started = performance.now();
+  const { positions } = layoutTree(wide);
+  assert.equal(positions.size, 1 + 40 + 400 + 1600);
+  assert.ok(performance.now() - started < 500);
+  assert.equal(overlaps(positions), null);
+});
+
+test("visual types map legacy node types", () => {
+  assert.equal(visualType({ node_type: "goal" }, 0), "project");
+  assert.equal(visualType({ node_type: "inbox" }, 0), "inbox");
+  assert.equal(visualType({ node_type: "goal" }, 1), "phase");
+  assert.equal(visualType({ node_type: "milestone" }, 2), "milestone");
+  assert.equal(visualType({ node_type: "research" }, 2), "task");
+  assert.equal(visualType({ node_type: "subtask" }, 3), "subtask");
+});
+
+test("connectors are orthogonal paths between edges", () => {
+  const path = connectorPath({ x: 0, y: 0, w: 100, h: 40 }, { x: 300, y: 100, w: 100, h: 40 });
+  assert.match(path, /^M100 20H/);
+  assert.match(path, /V/);
+  assert.match(path, /H300$/);
+  assert.equal(connectorPath({ x: 0, y: 0, w: 100, h: 40 }, { x: 300, y: 0, w: 100, h: 40 }), "M100 20H300");
+});
+
+test("progress matches the server's work-item and equal calculations", () => {
+  const root = n("p", [
+    n("A", [n("A1", [], { status: "completed" })]),
+    n("B", [
+      n("B1", [], { status: "completed" }),
+      n("B2", [n("B2a"), n("B2b")]),
+      n("B3", [], { status: "cancelled" }),
+    ]),
+  ]);
+  const leaves = computeProgress([root], "leaves");
+  assert.equal(leaves.progress.get("p"), 50);
+  assert.equal(leaves.progress.get("B"), 33.33);
+  assert.deepEqual(leaves.workItems.get("p"), [2, 4]);
+  assert.equal(computeProgress([root], "equal").progress.get("p"), 75);
+
+  root.children[1].children[1].status = "completed";
+  const after = computeProgress([root], "leaves");
+  assert.equal(after.progress.get("p"), 100);
+  assert.deepEqual(after.workItems.get("p"), [4, 4]);
+});
+
+test("manual percentages count on leaves only in work-item mode", () => {
+  const root = n("p", [n("leaf", [], { progress_override: 40 }), n("other")], { progress_override: 90 });
+  assert.equal(computeProgress([root], "leaves").progress.get("p"), 20);
+  assert.equal(computeProgress([root], "equal").progress.get("p"), 90);
+  const weighted = n("w", [n("hi", [], { priority: 5, status: "completed" }), n("lo", [], { priority: 1 })]);
+  assert.equal(computeProgress([weighted], "weighted").progress.get("w"), 83.33);
+});
+
+// ---------------------------------------------------------------- shared store (core.js)
+import { readFileSync, readdirSync } from "node:fs";
+import * as core from "../frontend/v2/core.js";
+
+test("the store indexes the tree and derives dependency waits", () => {
+  const roots = [n("p", [n("a", [n("a1", [], { status: "completed" })]), n("b")], { node_type: "project" })];
+  core.setRoots(roots);
+  core.state.dependencies = [
+    { source_id: "b", target_id: "a", kind: "depends_on" },
+    { source_id: "a1", target_id: "b", kind: "related" },
+  ];
+  assert.equal(core.projectOf("a1"), "p");
+  for (const item of core.subtree("p")) item.title = item.id.toUpperCase();
+  assert.deepEqual(core.pathOf("a1"), ["P", "A", "A1"]);
+  assert.deepEqual(core.prerequisitesOf("b"), ["a"]);
+  assert.equal(core.isWaiting("b"), true, "b waits for a, which is unfinished");
+  core.node("a").status = "completed";
+  assert.equal(core.isWaiting("b"), false);
+  assert.equal(core.isLeaf(core.node("a")), false);
+  assert.equal(core.typeOf(core.node("p")), "project");
+});
+
+test("display helpers escape markup and format API errors", () => {
+  assert.equal(core.escapeHtml(`<b title="x">&'</b>`), "&lt;b title=&quot;x&quot;&gt;&amp;&#39;&lt;/b&gt;");
+  assert.equal(core.errorMessage({ detail: [{ loc: ["body", "due_date"], msg: "Value error, Use YYYY-MM-DD" }] }, 422), "due date: Use YYYY-MM-DD");
+  assert.equal(core.errorMessage({ detail: "Cycle" }, 409), "Cycle");
+  assert.equal(core.errorMessage({}, 500), "Request failed (500)");
+  assert.equal(core.relativeDue(core.localToday()), "today");
+  assert.equal(core.relativeDue(core.localToday(1)), "tomorrow");
+  assert.equal(core.relativeDue(core.localToday(-3)), "3d overdue");
+  assert.equal(core.pct(33.4), "33%");
+  assert.equal(core.hours(1.5), "1.5h");
+});
+
+test("every name a V2 module imports from a sibling is exported by it", () => {
+  const dir = new URL("../frontend/v2/", import.meta.url);
+  const files = readdirSync(dir).filter((name) => /\.(m?js)$/.test(name));
+  const source = Object.fromEntries(files.map((name) => [name, readFileSync(new URL(name, dir), "utf8")]));
+  const exported = (name, symbol) => {
+    const text = source[name];
+    const escaped = symbol.replace(/\$/g, "\\$");
+    return new RegExp(`export\\s+(async\\s+)?(function|const|let|class)\\s+${escaped}(?![\\w$])`).test(text)
+      || new RegExp(`export\\s*\\{[^}]*(?<![\\w$])${escaped}(?![\\w$])[^}]*\\}`).test(text);
+  };
+  for (const [file, text] of Object.entries(source)) {
+    for (const match of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/([^"]+)"/g)) {
+      assert.ok(source[match[2]], `${file} imports missing module ${match[2]}`);
+      for (const symbol of match[1].split(",").map((part) => part.trim().split(/\s+as\s+/)[0]).filter(Boolean)) {
+        assert.ok(exported(match[2], symbol), `${file} imports ${symbol} which ${match[2]} does not export`);
+      }
+    }
+  }
+});
+
+test("V2 markup never uses inline styles or scripts (CSP: style-src/script-src 'self')", () => {
+  const html = readFileSync(new URL("../frontend/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /\sstyle=/);
+  assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/);
+  const dir = new URL("../frontend/v2/", import.meta.url);
+  for (const name of readdirSync(dir).filter((file) => file.endsWith(".js"))) {
+    const text = readFileSync(new URL(name, dir), "utf8");
+    assert.doesNotMatch(text, /\sstyle="/, `${name} writes an inline style attribute`);
+    assert.doesNotMatch(text, /setAttribute\("style"/, `${name} sets a style attribute`);
+  }
+});

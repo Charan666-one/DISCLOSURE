@@ -5,13 +5,11 @@ from collections import Counter
 import json
 import hmac
 import logging
-import os
 import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Literal
 
 from argon2 import PasswordHasher
@@ -40,16 +38,14 @@ from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
 from backend import ai_routes, workspace
-from backend.db import (  # re-exported: tests and tools use main.connect, main.db_path, ...
+from backend import db as _db
+from backend.db import (  # main.connect and main.db_path stay importable for tests and tools
     JOURNAL_KINDS,
     NODE_COLUMNS,
     OPEN_STATUSES,
-    STATUSES,
-    ClosingConnection,
     check_dependency,
     check_move_keeps_dependencies,
     connect,
-    db_path,
     encode,
     get_node,
     initialize_database,
@@ -59,7 +55,6 @@ from backend.db import (  # re-exported: tests and tools use main.connect, main.
     prerequisite_graph,
     prerequisite_pair,
     project_root,
-    reaches,
     record_event,
     status_side_effects,
     subtree_ids,
@@ -69,6 +64,7 @@ from backend.db import (  # re-exported: tests and tools use main.connect, main.
 FRONTEND = ROOT / "frontend"
 DEPENDENCY_KINDS = ("depends_on", "blocks", "related")
 PASSWORD_HASHER = PasswordHasher()
+db_path = _db.db_path  # kept as main.db_path for tests and maintenance scripts
 logger = logging.getLogger("disclosure")
 
 

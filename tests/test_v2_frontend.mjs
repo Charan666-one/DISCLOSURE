@@ -171,3 +171,13 @@ test("V2 markup never uses inline styles or scripts (CSP: style-src/script-src '
     assert.doesNotMatch(text, /setAttribute\("style"/, `${name} sets a style attribute`);
   }
 });
+
+test("the app shell never lays out by grid rows, so hidden panels cannot collapse the workspace", () => {
+  const css = readFileSync(new URL("../frontend/v2/styles.css", import.meta.url), "utf8");
+  for (const selector of [".app", ".workspace", ".tree-area"]) {
+    const rule = css.match(new RegExp(`(^|\\n)\\${selector} \\{([^}]*)\\}`));
+    assert.ok(rule, `${selector} rule exists`);
+    assert.match(rule[2], /display: flex; flex-direction: column/, `${selector} is a flex column`);
+    assert.doesNotMatch(rule[2], /grid-template-rows/, `${selector} has no grid rows`);
+  }
+});

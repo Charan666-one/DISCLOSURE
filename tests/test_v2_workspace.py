@@ -37,7 +37,8 @@ def project(client):
                            due_date=(TODAY - timedelta(days=1)).isoformat())
     client.post(f"/api/nodes/{train['id']}/dependencies", json={"target_id": dataset["id"]})
     client.post(f"/api/nodes/{dataset['id']}/dependencies", json={"target_id": evaluate["id"], "kind": "blocks"})
-    return {name: value for name, value in locals().items() if isinstance(value, dict) and "id" in value}
+    return {"root": root, "research": research, "build": build, "dataset": dataset, "papers": papers,
+            "train": train, "evaluate": evaluate}
 
 
 def test_dependency_detail_separates_prerequisites_dependents_and_waiting(client, project):

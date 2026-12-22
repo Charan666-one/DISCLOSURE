@@ -29,28 +29,87 @@ function section(title, items, options = {}, empty = "") {
   return `<section class="plan-section${options.tone ? ` tone-${options.tone}` : ""}"><h3>${title} <span class="count">${items.length}</span>${options.action || ""}</h3>${items.length ? `<ul class="task-list">${items.map((item) => itemRow(item, options)).join("")}</ul>` : `<p class="muted small">${empty}</p>`}</section>`;
 }
 
-// ---------------------------------------------------------------- resume strip
+// ---------------------------------------------------------------- resume strip ("Next up" bar)
+const RESUME_SKELETON = `<div class="resume-cell skeleton" aria-hidden="true"><span></span><span></span></div>`.repeat(4);
 let resumeToken = 0;
 export async function loadResume() {
   const strip = $("#resume-strip");
   const project = currentProject();
   if (!project || project.node_type === "inbox") { strip.classList.add("hidden"); return; }
   const token = ++resumeToken;
+  // Reserve the bar's space straight away so the tree never jumps when the data arrives.
+  if (strip.classList.contains("hidden") || strip.dataset.project !== project.id) {
+    strip.classList.remove("hidden");
+    strip.classList.add("loading");
+    strip.dataset.project = project.id;
+    strip.innerHTML = RESUME_SKELETON;
+  }
   try {
     const data = await request(`/projects/${project.id}/resume?${dayParams()}`);
     if (token !== resumeToken || state.projectId !== project.id) return;
-    strip.classList.remove("hidden");
-    const next = data.next_action;
-    strip.innerHTML = `
-      <div class="resume-cell"><span class="resume-label">Progress</span><strong>${pct(data.progress)}</strong><small>${data.work_items.done}/${data.work_items.total} work items</small></div>
-      <div class="resume-cell"><span class="resume-label">Current phase</span>${data.current_phase ? `<button type="button" class="link" data-open="${escapeHtml(data.current_phase.id)}" data-project="${escapeHtml(project.id)}">${escapeHtml(data.current_phase.title)}</button><small>${pct(data.current_phase.progress)}</small>` : "<strong>All phases done</strong>"}</div>
-      <div class="resume-cell"><span class="resume-label">Last worked on</span>${data.last_active_task ? `<button type="button" class="link" data-open="${escapeHtml(data.last_active_task.id)}" data-project="${escapeHtml(project.id)}">${escapeHtml(data.last_active_task.title)}</button><small>${data.last_activity ? `${escapeHtml(describeEvent(data.last_activity))} · ${escapeHtml(relativeTime(data.last_activity.created_at))}` : ""}</small>` : "<strong>—</strong><small>No activity yet</small>"}</div>
-      <div class="resume-cell${data.blocker_count ? " warn" : ""}"><span class="resume-label">Blockers</span>${data.blockers.length ? `<button type="button" class="link" data-open="${escapeHtml(data.blockers[0].id)}" data-project="${escapeHtml(project.id)}">${data.blocker_count} waiting or blocked</button><small>${escapeHtml(data.blockers[0].title)}: ${escapeHtml(data.blockers[0].reason)}</small>` : "<strong>None</strong>"}${data.overdue_count ? `<small class="overdue">${data.overdue_count} overdue</small>` : ""}</div>
-      <div class="resume-cell next"><span class="resume-label">Suggested next</span>${next ? `<button type="button" class="link strong" data-open="${escapeHtml(next.id)}" data-project="${escapeHtml(project.id)}">${escapeHtml(next.title)}</button><small>${escapeHtml(next.reason)}</small><span class="resume-actions"><button type="button" class="chip-button small" data-start="${escapeHtml(next.id)}">▶ Start</button><button type="button" class="chip-button small" data-focus="${escapeHtml(next.id)}">◎ Focus</button></span>` : "<strong>Nothing open</strong><small>Add work or reopen a block</small>"}</div>
-      ${data.last_journal ? `<div class="resume-cell journal"><span class="resume-label">Last note</span><small>${escapeHtml(JOURNAL_KINDS[data.last_journal.kind])} · ${escapeHtml(relativeTime(data.last_journal.created_at))}</small><span class="clip">${escapeHtml(data.last_journal.body)}</span></div>` : ""}`;
-  } catch {
-    strip.classList.add("hidden");
+    strip.classList.remove("loading");
+    strip.innerHTML = resumeMarkup(project, data);
+  } catch (error) {
+    if (token !== resumeToken) return;
+    strip.classList.remove("loading");
+    strip.innerHTML = `<div class="resume-cell failed"><span class="resume-label">Summary</span><strong>Could not load</strong><small>${escapeHtml(error.status ? error.message : "Check your connection")}</small></div><div class="resume-cell"><button type="button" class="button small" data-resume-retry>Try again</button></div>`;
   }
+}
+
+/** Phases of the open project with their progress, for the segmented bar. */
+function phaseSegments(project) {
+  const phases = project.children.filter((child) => child.status !== "cancelled");
+  if (!phases.length || phases.length > 12) return "";
+  return `<span class="phase-bars" aria-hidden="true">${phases.map((phase) => {
+    const value = Math.round((state.progress.get(phase.id) ?? 0) / 5) * 5;
+    return `<span class="phase-bar${phase.status === "completed" ? " done" : ""}"><span class="w-${value}"></span></span>`;
+  }).join("")}</span>`;
+}
+
+/** Open work items due within the next 7 days (today included). */
+function dueThisWeek(project) {
+  const today = localToday();
+  const limit = localToday(6);
+  let count = 0;
+  const stack = [...project.children];
+  while (stack.length) {
+    const item = stack.pop();
+    stack.push(...item.children);
+    if (!OPEN_STATUSES.has(item.status) || !item.due_date || !isLeaf(item)) continue;
+    if (item.due_date >= today && item.due_date <= limit) count += 1;
+  }
+  return count;
+}
+
+function resumeMarkup(project, data) {
+  const next = data.next_action;
+  const nextNode = next ? node(next.id) : null;
+  const pid = escapeHtml(project.id);
+  const phases = project.children.filter((child) => child.status !== "cancelled");
+  const phaseIndex = data.current_phase ? phases.findIndex((phase) => phase.id === data.current_phase.id) : -1;
+  const week = dueThisWeek(project);
+  const nextMeta = nextNode ? [
+    nextNode.priority ? `<span class="prio-chip p${nextNode.priority}">P${nextNode.priority}</span>` : "",
+    nextNode.due_date ? `<span class="num ${dueClass(nextNode)}">due ${escapeHtml(relativeDue(nextNode.due_date))}</span>` : "",
+    nextNode.estimate_hours ? `<span class="num">${escapeHtml(hours(nextNode.estimate_hours))}</span>` : "",
+  ].filter(Boolean).join("") : "";
+  return `
+    <div class="resume-cell progress-cell"><span class="resume-label">Progress</span>
+      <span class="progress-head"><strong class="num">${pct(data.progress)}</strong><small class="num">${data.work_items.done} of ${data.work_items.total} done</small></span>
+      ${phaseSegments(project)}
+      ${data.current_phase ? `<small>${phaseIndex >= 0 ? `Phase ${phaseIndex + 1} of ${phases.length}: ` : ""}<button type="button" class="link inline" data-open="${escapeHtml(data.current_phase.id)}" data-project="${pid}">${escapeHtml(data.current_phase.title)}</button> · <span class="num">${pct(data.current_phase.progress)}</span></small>` : "<small>All phases done</small>"}
+    </div>
+    <div class="resume-cell next"><span class="resume-label">Next up</span>${next ? `
+      <button type="button" class="link strong" data-open="${escapeHtml(next.id)}" data-project="${pid}">${escapeHtml(next.title)}</button>
+      ${nextMeta ? `<span class="next-meta">${nextMeta}</span>` : ""}
+      <small>${escapeHtml(next.reason)}</small>
+      <span class="resume-actions"><button type="button" class="button primary small" data-start="${escapeHtml(next.id)}">▶ Start</button><button type="button" class="button small" data-focus="${escapeHtml(next.id)}">◎ Focus <kbd>F</kbd></button></span>`
+      : "<strong>Nothing open</strong><small>Add work or reopen a block</small>"}
+    </div>
+    <div class="resume-cell"><span class="resume-label">Last worked on</span>${data.last_active_task ? `<button type="button" class="link" data-open="${escapeHtml(data.last_active_task.id)}" data-project="${pid}">${escapeHtml(data.last_active_task.title)}</button><small>${data.last_activity ? `${escapeHtml(describeEvent(data.last_activity))} · ${escapeHtml(relativeTime(data.last_activity.created_at))}` : ""}</small>` : "<strong>—</strong><small>No activity yet</small>"}</div>
+    <div class="resume-cell${data.blocker_count ? " warn" : ""}"><span class="resume-label">Blocked</span>${data.blockers.length ? `<button type="button" class="link" data-open="${escapeHtml(data.blockers[0].id)}" data-project="${pid}"><span class="num">${data.blocker_count}</span> waiting or blocked</button><small>${escapeHtml(data.blockers[0].title)}: ${escapeHtml(data.blockers[0].reason)}</small>` : "<strong>None</strong><small>Nothing is blocked</small>"}</div>
+    <div class="resume-cell${data.overdue_count ? " warn" : ""}"><span class="resume-label">Due this week</span><strong class="num">${week} task${week === 1 ? "" : "s"}</strong>${data.overdue_count ? `<small class="overdue">${data.overdue_count} overdue</small>` : "<small>Nothing overdue</small>"}</div>
+    ${data.last_journal ? `<div class="resume-cell journal"><span class="resume-label">Last note</span><small>${escapeHtml(JOURNAL_KINDS[data.last_journal.kind])} · ${escapeHtml(relativeTime(data.last_journal.created_at))}</small><span class="clip">${escapeHtml(data.last_journal.body)}</span></div>` : ""}`;
 }
 
 // ---------------------------------------------------------------- focus mode
@@ -346,6 +405,7 @@ export function install() {
     if (focus) return emit("open-node", { projectId: null, nodeId: focus, focus: true });
     const start = target.closest("[data-start]")?.dataset.start;
     if (start) { await setStatuses([{ id: start, status: "in_progress" }], { label: "Start" }).catch(() => {}); return loadResume(); }
+    if (target.closest("[data-resume-retry]")) { $("#resume-strip").dataset.project = ""; return loadResume(); }
     if (target.closest("[data-close-focus]")) return closeFocus();
     const focusStatus = target.closest("[data-focus-status]")?.dataset.focusStatus;
     if (focusStatus) { await setStatuses([{ id: state.focusId, status: focusStatus }]).catch(() => {}); return renderFocus(); }

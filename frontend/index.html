@@ -35,13 +35,19 @@
         <nav class="view-nav" aria-label="Views">
           <button type="button" data-view="workspace">Workspace</button>
           <button type="button" data-view="today">Today</button>
+          <button id="nav-capture" type="button" class="nav-capture" aria-label="Quick capture" title="Quick capture (Q)">＋</button>
           <button type="button" data-view="week">Week</button>
           <button type="button" data-view="journal">Journal</button>
         </nav>
+        <form id="header-capture" class="header-capture" autocomplete="off">
+          <label class="sr-only" for="header-capture-input">Quick capture</label>
+          <input id="header-capture-input" maxlength="1000" placeholder="Capture a task: Write report tomorrow !high 2h" enterkeyhint="go">
+          <kbd aria-hidden="true">Q</kbd>
+        </form>
         <div class="topbar-actions">
           <div id="header-stats" class="header-stats"></div>
           <button id="capture-button" type="button" class="button capture" title="Quick capture (Q)">＋ Capture <kbd>Q</kbd></button>
-          <button id="generate-button" type="button" class="button ai" title="Build a project tree with AI, or from your own outline">✦ Generate</button>
+          <button id="generate-button" type="button" class="button ai" title="Build a project tree with AI, or from your own outline">✦<span class="button-label"> Generate</span></button>
           <div class="menu-wrap">
             <button id="more-button" type="button" class="icon-button" aria-haspopup="true" aria-expanded="false" aria-label="More">⋯</button>
             <div id="more-menu" class="menu hidden" role="menu">
@@ -60,7 +66,7 @@
       </header>
 
       <main id="workspace" class="workspace">
-        <section id="resume-strip" class="resume-strip hidden" aria-label="Project resume"></section>
+        <section id="resume-strip" class="resume-strip hidden" aria-label="Project resume" aria-live="polite"></section>
         <div class="split">
           <section class="tree-area" aria-label="Project tree">
             <div class="tree-toolbar">
@@ -111,6 +117,10 @@
                 <h2>Start your first project</h2>
                 <p class="muted">Describe what you want to build and let AI draft the full execution tree, or start from an empty project.</p>
                 <div class="row"><button id="empty-generate" type="button" class="button ai">✦ Generate with AI</button><button id="empty-new" type="button" class="button">Empty project</button></div>
+              </div>
+              <div id="tree-status" class="tree-status" role="status" aria-live="polite">
+                <div class="skeleton-tree" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+                <p class="muted small">Loading your projects…</p>
               </div>
             </div>
             <div id="outline-view" class="outline-view hidden"></div>

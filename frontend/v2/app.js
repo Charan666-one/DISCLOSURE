@@ -9,7 +9,9 @@ import * as views from "./views.js";
 import * as dialogs from "./dialogs.js";
 
 const VIEWS = ["workspace", "today", "week", "journal"];
-state.workspaceMode = localStorage.getItem("disclosure-workspace-mode") === "outline" ? "outline" : "tree";
+// Phones open the checklist (easier to tap) unless the user already picked a mode.
+const savedMode = localStorage.getItem("disclosure-workspace-mode");
+state.workspaceMode = savedMode ? (savedMode === "outline" ? "outline" : "tree") : (matchMedia("(max-width: 767px)").matches ? "outline" : "tree");
 
 // ---------------------------------------------------------------- auth
 async function bootstrap() {
@@ -102,6 +104,7 @@ async function refresh({ initial = false } = {}) {
       state.dependencies = dependencies;
       recompute();
       state.loaded = true;
+      setTreeStatus(null);
       if (!node(state.projectId)) state.projectId = projects()[0]?.id || inbox()?.id || null;
       if (state.selectedId && !node(state.selectedId)) state.selectedId = null;
       if (!state.selectedId || projectOf(state.selectedId) !== state.projectId) state.selectedId = keepSelection && node(keepSelection) && projectOf(keepSelection) === state.projectId ? keepSelection : state.projectId;
@@ -114,12 +117,26 @@ async function refresh({ initial = false } = {}) {
       if (!initial && state.projectId !== previousProject) views.loadResume();
       updateStats();
     } catch (error) {
-      if (error.status !== 401) toast(error.message);
+      if (error.status !== 401) {
+        if (state.loaded) toast(error.message); else setTreeStatus(error.status ? error.message : "Check your connection, then try again.");
+      }
     } finally {
       refreshing = null;
     }
   })();
   return refreshing;
+}
+
+/** Loading skeleton until the first load, an error card with Retry if it fails, nothing after. */
+function setTreeStatus(message) {
+  const box = $("#tree-status");
+  if (!box) return;
+  if (message === null) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  box.classList.toggle("failed", Boolean(message));
+  box.innerHTML = message
+    ? `<p class="eyebrow">COULD NOT LOAD</p><h2>Your projects did not load</h2><p class="muted">${escapeHtml(message)}</p><div class="row"><button type="button" class="button primary" data-retry-load>Try again</button></div>`
+    : '<div class="skeleton-tree" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div><p class="muted small">Loading your projects…</p>';
 }
 
 async function updateStats() {
@@ -352,6 +369,21 @@ function install() {
   $("#inbox-button").addEventListener("click", () => { const box = inbox(); if (box) { openProject(box.id); setView("workspace"); } else toast("The Inbox is empty. Press Q to capture something."); });
   $$("[data-view]").forEach((button) => button.addEventListener("click", () => setView(button.dataset.view)));
   $("#capture-button").addEventListener("click", () => dialogs.openCapture());
+  $("#nav-capture").addEventListener("click", () => dialogs.openCapture());
+  $("#header-capture").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = $("#header-capture-input");
+    const text = input.value.trim();
+    input.value = "";
+    input.blur();
+    dialogs.openCapture(text, { review: Boolean(text) });
+  });
+  $("#header-capture-input").addEventListener("keydown", (event) => { if (event.key === "Escape") event.target.blur(); });
+  $("#tree-status").addEventListener("click", (event) => {
+    if (!event.target.closest("[data-retry-load]")) return;
+    setTreeStatus("");
+    refresh({ initial: true });
+  });
   $("#generate-button").addEventListener("click", () => dialogs.openGenerate());
   $("#new-project-button").addEventListener("click", newProject);
   $("#empty-generate").addEventListener("click", () => dialogs.openGenerate());

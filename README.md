@@ -24,7 +24,7 @@ A private, single-owner workspace for planning and executing personal projects. 
 - **Automatic backups:** a verified SQLite backup at startup and every 24 hours, keeping the newest 14 (configurable).
 - **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30) and each device keeps its own session.
 
-Press <kbd>?</kbd> in the app for every keyboard shortcut. The user manual (setup, features, a daily routine and troubleshooting; it predates the new quick capture, Inbox and timeline described above) is in the app under **⋯ → User manual (PDF)**, and at [`frontend/manual/DISCLOSURE-User-Manual.pdf`](frontend/manual/DISCLOSURE-User-Manual.pdf).
+Press <kbd>?</kbd> in the app for every keyboard shortcut. The user manual (setup, every feature, a daily routine and troubleshooting) is in the app under **⋯ → User manual (PDF)**, and at [`frontend/manual/DISCLOSURE-User-Manual.pdf`](frontend/manual/DISCLOSURE-User-Manual.pdf).
 
 ## AI and machine learning
 

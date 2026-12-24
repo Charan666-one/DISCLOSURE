@@ -249,3 +249,63 @@ test("outline depth maps to types and uneven indentation still nests sensibly", 
   assert.equal(many.nodes.length, 200);
   assert.equal(many.warnings.length, 1);
 });
+
+// ---------------------------------------------------------------- offline capture queue
+import { createQueue } from "../frontend/v2/capture-queue.mjs";
+
+function memoryStorage() {
+  const values = new Map();
+  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+}
+const failure = (status) => Object.assign(new Error(status ? `HTTP ${status}` : "offline"), { status });
+
+test("a capture is on the device before it is sent and leaves only when the server has it", async () => {
+  const storage = memoryStorage();
+  let during;
+  const queue = createQueue({ storage, send: async (entry) => { during = queue.items().length; return { id: entry.id }; } });
+  assert.deepEqual(await queue.add({ id: "a", text: "Buy milk" }), { id: "a" });
+  assert.equal(during, 1);
+  assert.equal(queue.items().length, 0);
+});
+
+test("captures survive being offline and a reload, and sync once in order", async () => {
+  const storage = memoryStorage();
+  let online = false;
+  const sent = [];
+  const send = async (entry) => { if (!online) throw failure(); sent.push(entry.id); return entry; };
+  const before = createQueue({ storage, send });
+  assert.equal(await before.add({ id: "a", text: "1" }), null);
+  assert.equal(await before.add({ id: "b", text: "2" }), null);
+  const queue = createQueue({ storage, send }); // after a reload
+  assert.equal(await queue.flush(), 0);
+  assert.equal(queue.items().length, 2);
+  online = true;
+  const [first, second] = await Promise.all([queue.flush(), queue.flush()]);
+  assert.equal(first, 2);
+  assert.equal(second, 2, "a second flush joins the running one");
+  assert.deepEqual(sent, ["a", "b"]);
+  assert.equal(queue.items().length, 0);
+});
+
+test("a refused capture is kept with its reason and does not hold up the others; an expired session waits", async () => {
+  const storage = memoryStorage();
+  const answers = { bad: 422, later: 401 };
+  const queue = createQueue({ storage, send: async (entry) => { if (answers[entry.id]) throw failure(answers[entry.id]); return entry; } });
+  await queue.add({ id: "bad", text: "x" });
+  await queue.add({ id: "later", text: "y" });
+  assert.equal(queue.items()[0].error, "HTTP 422");
+  assert.equal(queue.items()[1].error, undefined);
+  delete answers.later;
+  assert.equal(await queue.flush(), 1);
+  assert.deepEqual(queue.items().map((item) => item.id), ["bad"]);
+});
+
+test("captures still work when the browser refuses storage", async () => {
+  const blocked = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); } };
+  let online = false;
+  const queue = createQueue({ storage: blocked, send: async (entry) => { if (!online) throw failure(); return entry; } });
+  await queue.add({ id: "a", text: "1" });
+  assert.equal(queue.items().length, 1);
+  online = true;
+  assert.equal(await queue.flush(), 1);
+});

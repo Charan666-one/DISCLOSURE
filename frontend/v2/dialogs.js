@@ -1,7 +1,7 @@
-// Dialogs: AI tree generation (preview → edit → approve), quick capture,
+// Dialogs: AI tree generation (preview → edit → approve),
 // AI settings, workspace settings, recently deleted, export/import, shortcuts.
 import {
-  $, $$, STATUS_NAMES, TYPE_NAMES, currentProject, emit, escapeHtml, hours, localToday, node, on, projects, pushUndo,
+  $, $$, STATUS_NAMES, TYPE_NAMES, emit, escapeHtml, hours, localToday, node, on, pushUndo,
   request, savePref, shortDate, state, toast, tzOffset,
 } from "./core.js";
 import { outlineStats, parseOutline } from "./outline.mjs";
@@ -11,17 +11,20 @@ const TYPES = ["phase", "milestone", "task", "subtask"];
 // ================================================================ generate tree
 const generator = { proposal: null, request: null, busy: false, mode: "ai" };
 
-export function openGenerate({ parentId = null, mode = null } = {}) {
+export function openGenerate({ parentId = null, mode = null, description = "", title = "", captureId = null } = {}) {
   const dialog = $("#generate-dialog");
   const form = $("#generate-form");
   generator.proposal = null;
   generator.request = null;
   generator.parentId = parentId;
+  generator.captureId = captureId; // the quick capture entry this plan came from
   form.reset();
   form.elements.start_date.value = localToday();
   const parent = parentId ? node(parentId) : null;
   $("#generate-title-field").classList.toggle("hidden", Boolean(parent));
   if (parent) form.elements.description.value = parent.description || parent.title;
+  if (description) form.elements.description.value = description;
+  if (title && !parent) form.elements.title.value = title;
   showGenerateStep("form");
   // AI is the default when it is available; the outline is always there as the manual path.
   dialog.showModal();
@@ -182,15 +185,20 @@ async function approveTree(button) {
   try {
     const saved = await request("/trees/apply", { method: "POST", body });
     $("#generate-dialog").close();
+    const captureId = generator.captureId;
+    const reopenCapture = async () => { if (captureId) { await request(`/captures/${captureId}/reopen`, { method: "POST", body: {} }).catch(() => {}); emit("captures-recount"); emit("captures-changed"); } };
+    if (captureId) emit("capture-planned", { captureId, nodeId: generator.parentId || saved.root_id });
     if (generator.parentId) {
       pushUndo(`${body.source === "manual" ? "Outline" : "AI plan"} (${saved.count} blocks)`, async () => {
         for (const id of saved.created) await request(`/nodes/${id}`, { method: "DELETE" }).catch(() => {});
+        await reopenCapture();
         emit("sync-now");
       });
       emit("open-node", { projectId: saved.project_id, nodeId: generator.parentId, sync: true });
     } else {
       pushUndo(`${body.source === "manual" ? "Project" : "AI project"} “${body.project.title}”`, async () => {
         await request(`/nodes/${saved.root_id}`, { method: "DELETE" });
+        await reopenCapture();
         emit("sync-now");
       });
       emit("open-node", { projectId: saved.project_id, nodeId: saved.root_id, sync: true, fit: true });
@@ -200,116 +208,6 @@ async function approveTree(button) {
     toast(error.message);
   } finally {
     button.disabled = false;
-  }
-}
-
-// ================================================================ quick capture
-const capture = { draft: null, response: null };
-
-export function openCapture(prefill = "", { review = false } = {}) {
-  const dialog = $("#capture-dialog");
-  const form = $("#capture-form");
-  form.reset();
-  form.elements.text.value = prefill;
-  capture.draft = null;
-  $("#capture-review").classList.add("hidden");
-  $("#capture-review").innerHTML = "";
-  form.elements.use_ai.checked = state.ai.enabled && localStorage.getItem("disclosure-capture-ai") !== "off";
-  form.elements.use_ai.disabled = !state.ai.enabled;
-  $("#capture-ai-label").textContent = state.ai.enabled ? `Understand with ${state.ai.label}` : "AI off: offline parser";
-  dialog.showModal();
-  form.elements.text.focus();
-  // From the header field: the text is already typed, so go straight to the review.
-  if (review && prefill.trim()) draftCapture();
-}
-
-async function draftCapture() {
-  const form = $("#capture-form");
-  const text = form.elements.text.value.trim();
-  if (!text) return;
-  const useAi = form.elements.use_ai.checked;
-  savePref("disclosure-capture-ai", useAi ? "on" : "off");
-  const button = form.querySelector("[data-capture-draft]");
-  button.disabled = true;
-  button.textContent = useAi ? "✦ Reading…" : "Reading…";
-  try {
-    const project = currentProject();
-    const response = await request("/ai/quick-task", { method: "POST", body: {
-      text, use_ai: useAi, project_id: project && project.node_type !== "inbox" ? project.id : null,
-      selected_id: state.selectedId && node(state.selectedId) ? state.selectedId : null, today: localToday(), tz_offset: tzOffset(),
-    } });
-    capture.response = response;
-    capture.draft = { ...response.draft };
-    renderCaptureReview();
-  } catch (error) {
-    toast(error.message);
-  } finally {
-    button.disabled = false;
-    button.textContent = "Review ↵";
-  }
-}
-
-function placeOptions(selected) {
-  const options = ['<option value="">📥 Inbox (organize later)</option>'];
-  for (const root of projects()) {
-    const stack = [[root, 0]];
-    while (stack.length) {
-      const [item, depth] = stack.pop();
-      if (depth > 3) continue;
-      options.push(`<option value="${escapeHtml(item.id)}"${item.id === selected ? " selected" : ""}>${"\u00a0\u00a0".repeat(depth)}${depth ? "└ " : ""}${escapeHtml(item.title)}</option>`);
-      for (let index = item.children.length - 1; index >= 0; index -= 1) if (item.children[index].children !== undefined) stack.push([item.children[index], depth + 1]);
-    }
-  }
-  return options.join("");
-}
-
-function renderCaptureReview() {
-  const box = $("#capture-review");
-  const { response, draft } = capture;
-  box.classList.remove("hidden");
-  const clarify = response.needs_clarification;
-  box.innerHTML = `
-    ${response.notice ? `<p class="banner">${escapeHtml(response.notice)}</p>` : ""}
-    ${clarify ? `<div class="banner ask"><strong>${escapeHtml(response.question || "Where should this go?")}</strong><div class="candidate-row">${response.candidates.map((candidate) => `<button type="button" class="chip-button" data-candidate="${escapeHtml(candidate.id)}">${escapeHtml(candidate.path)}</button>`).join("")}<button type="button" class="chip-button" data-candidate="">📥 Inbox</button></div></div>` : ""}
-    <div class="capture-grid">
-      <label class="wide"><span class="field-label">Title</span><input name="c_title" value="${escapeHtml(draft.title)}" maxlength="300"></label>
-      <label class="wide"><span class="field-label">Where</span><select name="c_parent">${placeOptions(draft.parent_id)}</select></label>
-      <label><span class="field-label">Priority</span><select name="c_priority">${[1, 2, 3, 4, 5].map((value) => `<option value="${value}"${draft.priority === value ? " selected" : ""}>P${value}${value === 5 ? " · urgent" : value === 1 ? " · low" : ""}</option>`).join("")}</select></label>
-      <label><span class="field-label">Deadline</span><input type="date" name="c_due" value="${escapeHtml(draft.due_date || "")}"></label>
-      <label><span class="field-label">Estimate (h)</span><input type="number" min="0" step="0.5" name="c_estimate" value="${draft.estimate_hours ?? ""}"></label>
-      <label class="inline-check"><input type="checkbox" name="c_today"${draft.plan_today ? " checked" : ""}> Add to today's plan</label>
-      ${draft.description ? `<label class="wide"><span class="field-label">Description</span><textarea name="c_description" rows="2">${escapeHtml(draft.description)}</textarea></label>` : ""}
-      ${response.depends_on.length ? `<div class="wide"><span class="field-label">Needs first</span>${response.depends_on.map((item) => `<label class="inline-check"><input type="checkbox" name="c_dep" value="${escapeHtml(item.id)}" checked> ${escapeHtml(item.path)}</label>`).join("")}</div>` : ""}
-    </div>
-    <div class="dialog-actions"><span class="muted small">${response.source === "ai" ? `✦ Drafted by ${escapeHtml(response.provider)}` : "Offline parser"} · nothing is saved until you confirm</span><button type="button" class="button primary" data-capture-save>Save task</button></div>`;
-  if (!clarify) box.querySelector("[data-capture-save]").focus();
-}
-
-async function saveCapture() {
-  const box = $("#capture-review");
-  const value = (name) => box.querySelector(`[name="${name}"]`);
-  const title = value("c_title").value.trim();
-  if (!title) { toast("Give the task a title"); return; }
-  const parent = value("c_parent").value || null;
-  const body = {
-    title, parent_id: parent, priority: Number(value("c_priority").value), due_date: value("c_due").value || null,
-    estimate_hours: value("c_estimate").value ? Number(value("c_estimate").value) : null,
-    description: value("c_description")?.value.trim() || "",
-    depends_on: $$('[name="c_dep"]', box).filter((input) => input.checked).map((input) => input.value),
-    plan_date: value("c_today").checked ? localToday() : null,
-    node_type: parent && node(parent) && ["task", "subtask"].includes(node(parent).node_type) ? "subtask" : "task",
-    source: capture.response.source,
-  };
-  try {
-    const saved = await request("/capture", { method: "POST", body });
-    $("#capture-dialog").close();
-    pushUndo(`Capture “${title}”`, async () => { await request(`/nodes/${saved.node.id}`, { method: "DELETE" }); emit("sync-now"); });
-    emit("captured", saved);
-    toast(parent ? `Added “${title}” to ${node(parent)?.title || "the project"}` : `Added “${title}” to the Inbox`, {
-      label: "Show", run: () => emit("open-node", { projectId: saved.project_id, nodeId: saved.node.id }),
-    });
-  } catch (error) {
-    toast(error.message);
   }
 }
 
@@ -431,8 +329,8 @@ async function importFile(file) {
 // ================================================================ shortcuts
 export const SHORTCUTS = [
   ["Workspace", [["↑ ↓ ← →", "Move through the tree"], ["Enter", "Add a sibling"], ["Tab", "Add a child"], ["N", "Add a child"], ["S", "Add a sibling"], ["E / F2", "Rename"], ["C / X", "Complete or reopen"], ["Delete", "Delete (with undo)"], ["Space", "Expand or collapse"], ["F", "Focus mode"], ["T", "Add to today's plan"], ["B", "Break into subtasks (AI, or manual tools)"]]],
-  ["Navigate", [["/", "Search the tree"], ["0", "Fit tree to screen"], ["+ / −", "Zoom"], ["[ ]", "Previous / next project"], ["L", "Tree ↔ outline"], ["1 2 3 4", "Panel tabs"], ["G then T/W/J/P", "Today, Week, Journal, Projects"]]],
-  ["Anywhere", [["Q", "Quick capture"], ["Ctrl+K", "Quick capture"], ["Ctrl+Z", "Undo"], ["Esc", "Close / exit focus"], ["?", "This help"]]],
+  ["Navigate", [["/", "Search the tree"], ["0", "Fit tree to screen"], ["+ / −", "Zoom"], ["[ ]", "Previous / next project"], ["L", "Tree ↔ outline"], ["1 2 3 4", "Panel tabs"], ["G then T/W/J/I/P", "Today, Week, Journal, Inbox, Projects"]]],
+  ["Anywhere", [["Ctrl/⌘+Shift+Space", "Quick capture, even while typing"], ["Q", "Quick capture"], ["Ctrl+K", "Quick capture"], ["Ctrl+Z", "Undo"], ["Esc", "Close / exit focus"], ["?", "This help"]]],
 ];
 
 export function openShortcuts() {
@@ -471,24 +369,6 @@ export function install() {
       next = next.nextElementSibling;
     }
     row.classList.toggle("excluded", !box.checked);
-  });
-
-  const captureForm = $("#capture-form");
-  captureForm.addEventListener("submit", (event) => { event.preventDefault(); if (capture.draft && !$("#capture-review").classList.contains("hidden")) saveCapture(); else draftCapture(); });
-  captureForm.addEventListener("input", (event) => { if (event.target.name === "text") { capture.draft = null; $("#capture-review").classList.add("hidden"); } });
-  captureForm.querySelector("[data-capture-draft]").addEventListener("click", draftCapture);
-  $("#capture-review").addEventListener("click", (event) => {
-    if (event.target.closest("[data-capture-save]")) return saveCapture();
-    const candidate = event.target.closest("[data-candidate]");
-    if (candidate) {
-      $('[name="c_parent"]', $("#capture-review")).value = candidate.dataset.candidate;
-      candidate.closest(".banner").classList.add("answered");
-      candidate.closest(".banner").innerHTML = `✓ ${candidate.dataset.candidate ? `Going to ${escapeHtml(candidate.textContent)}` : "Going to the Inbox"}`;
-      $("[data-capture-save]").focus();
-    }
-  });
-  $("#capture-review").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.target.matches("textarea, button")) { event.preventDefault(); saveCapture(); }
   });
 
   const aiForm = $("#ai-settings-form");

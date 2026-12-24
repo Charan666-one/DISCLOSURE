@@ -11,17 +11,20 @@ A private, single-owner workspace for planning and executing personal projects. 
 - **Tree interactions:** click to select, double-click or <kbd>E</kbd> to rename, <kbd>Tab</kbd>/<kbd>N</kbd> to add a child, <kbd>Enter</kbd>/<kbd>S</kbd> to add a sibling (keep typing and pressing Enter to add several), drag a card onto another card to move it inside, or onto its top or bottom edge to place it before or after. Collapse branches with the ⊖ handle or <kbd>Space</kbd>, zoom with <kbd>Ctrl</kbd>+scroll or <kbd>+</kbd>/<kbd>−</kbd>, pan by dragging the background, press <kbd>0</kbd> to fit, use the minimap for large trees, and <kbd>/</kbd> to search and highlight. Arrow keys move through the tree.
 - **Status at a glance:** not started is grey, in progress blue, completed green (and subdued), blocked red, on hold amber; blocks waiting on unfinished prerequisites get a dashed amber outline and a WAITING label. Selecting a block draws its dependency arrows; **Dependencies** in the toolbar shows all of them.
 - **Marking work:** tick the ✓ circle on any card, press <kbd>C</kbd>, use the status buttons in the panel, or switch to the **Outline** (<kbd>L</kbd>) checklist for bulk changes. Completing a block with open sub-blocks asks whether to complete them too. Every change is undone with <kbd>Ctrl</kbd>+<kbd>Z</kbd>.
-- **Quick capture (<kbd>Q</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd>, anywhere):** type a sentence such as “Complete model evaluation tomorrow with high priority”. You review the extracted title, place, priority, deadline and estimate before it is saved. If the place is ambiguous you are asked instead of it guessing; leave the place empty to drop it in the **📥 Inbox** and organize it later.
+- **Quick capture, from anywhere:** press <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>Space</kbd> (or <kbd>Q</kbd>, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>K</kbd>, the **＋ Capture** button, or the field in the header), type anything and press <kbd>Enter</kbd>. The entry is saved at once, exactly as typed, and sorted into Task, Idea, Completed, Blocker or Note; pick a category yourself if you prefer. DISCLOSURE then suggests what to do with it (“Mark *CPU scheduling* completed”, “Plan it as a project”) and changes a project only when you accept. **Add details…** opens the full task form. The shortcut works while the DISCLOSURE tab is focused.
+- **📥 Inbox (<kbd>G</kbd> then <kbd>I</kbd>):** every entry waits here until you file it. Search, filter, edit, change category, accept the suggestion, file it to a project or block, archive or delete, one at a time or in bulk. Everything can be undone.
+- **Timeline (in the Inbox view):** what you recorded and changed, by day, with completed, planned and blocked work kept apart.
+- **Offline:** while the app is open, entries typed without a connection are kept on the device and sent once when it returns.
 - **Focus mode (<kbd>F</kbd>):** one block on screen with its description, prerequisites, steps, a journal note box and completion controls.
 - **Today:** your plan for the day (blocks referenced, never copied), unfinished work from earlier days, overdue and due today, suggested next actions, high priority, the **deadline radar** (next 7 days, blocked, waiting) and local forecasts. <kbd>T</kbd> or ☀ Today adds the selected block to today's plan.
 - **Week:** weekly objectives, a 7-day plan, completed and unfinished work, deadlines and progress per project, plus the optional ✦ Weekly review.
 - **Journal:** record what you accomplished, decisions, problems, solutions tried, next steps and observations, per project and optionally per block, so you can pick a project back up months later.
 - **Nothing is lost by accident:** deleting moves a block or project to **⋯ → Recently deleted** for 30 days, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> restores it with its IDs, children, dependencies, journal and history.
-- **Own your data:** **⋯ → Export data** downloads everything (projects, dependencies, history, journal, plans, weekly goals) as JSON; **Import data** loads an export as copies.
+- **Own your data:** **⋯ → Export data** downloads everything (projects, dependencies, history, journal, plans, weekly goals, captured entries) as JSON; **Import data** loads an export as copies.
 - **Automatic backups:** a verified SQLite backup at startup and every 24 hours, keeping the newest 14 (configurable).
 - **Stay signed in:** sessions slide forward while you use the app (7 days by default, capped at 30) and each device keeps its own session.
 
-Press <kbd>?</kbd> in the app for every keyboard shortcut. The complete user manual (setup, every feature, a daily routine and troubleshooting) is in the app under **⋯ → User manual (PDF)**, and at [`frontend/manual/DISCLOSURE-User-Manual.pdf`](frontend/manual/DISCLOSURE-User-Manual.pdf).
+Press <kbd>?</kbd> in the app for every keyboard shortcut. The user manual (setup, features, a daily routine and troubleshooting; it predates the new quick capture, Inbox and timeline described above) is in the app under **⋯ → User manual (PDF)**, and at [`frontend/manual/DISCLOSURE-User-Manual.pdf`](frontend/manual/DISCLOSURE-User-Manual.pdf).
 
 ## AI and machine learning
 
@@ -52,7 +55,8 @@ The two primary AI operations:
 | Operation | Where | What you get |
 |---|---|---|
 | **Complete project tree generation** (`POST /api/ai/generate-tree`) | **✦ Generate** in the header, or **✦ Plan this branch** for the selected block | Describe the project (optionally a deadline, hours per week and level of detail). The AI returns a validated tree: overview, objectives, phases, milestones, tasks and subtasks with descriptions, priorities, estimates, due dates, dependencies and risks, in execution order. You see a **preview** where you can rename blocks, change their type, untick branches or **regenerate with feedback**. Nothing is saved until you press **Approve and save**, which writes the whole tree in one transaction (undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>). It never overwrites an existing project; for a branch it adds new blocks and skips what is already there. |
-| **Quick task assignment** (`POST /api/ai/quick-task`) | **＋ Capture** (<kbd>Q</kbd>) | Extracts the title, description, project and parent block, priority, deadline, estimate and explicitly mentioned prerequisites from one sentence. You confirm before saving. When the place is ambiguous it asks a clarification question with candidates instead of guessing. Never creates more than one task. Untick *Understand with AI* (or turn AI off) to use the offline parser. |
+| **Quick task assignment** (`POST /api/ai/quick-task`) | **＋ Capture** → **Add details…** | Extracts the title, description, project and parent block, priority, deadline, estimate and explicitly mentioned prerequisites from one sentence. You confirm before saving. When the place is ambiguous it asks a clarification question with candidates instead of guessing. Never creates more than one task. Untick *Let … read entries the offline rules can't place* (or turn AI off) to use the offline parser. |
+| **Reading an entry** (`POST /api/captures/{id}/interpret`) | Automatic, or **✦ Ask AI** in the Inbox | Runs after the entry is saved, and only when the offline rules cannot place it (or it is long or has several instructions). Proposes a category and one action on an existing block, a new task, or a plan with preview. Never changes a project; if the provider fails, the entry and its offline suggestion stay. |
 
 **✦ AI Assist tab** (selected block): break into subtasks, improve the description, suggest missing steps, identify blockers, recommend next actions and reorganize the branch into groups. Each returns a proposal you apply or ignore. **✦ Weekly review** (Week view) writes a short review from your week's facts.
 
@@ -63,7 +67,7 @@ Ordinary operations (create, edit, move, complete, delete, priorities, dependenc
 | AI feature | Manual path (no AI) |
 |---|---|
 | ✦ Generate / ✦ Plan this branch | **✎ Write an outline**: type the plan as an indented list (markers `!high`, `!low`, `p1`–`p5`, `3h`, `2027-01-15`). It gets the same preview, editing and one-step save. The dialog opens on the outline automatically when AI is off, and offers it whenever an AI request fails. |
-| Quick capture | The offline parser reads dates, priorities, estimates and `#tags`; you review and edit every field before saving. |
+| Quick capture | Offline rules pick the category, find the matching block and read dates, priorities, estimates and `#tags`. File, edit or link every entry by hand in the Inbox. |
 | AI Assist: break into subtasks, missing steps | **Manual tools → Add sub-blocks**: one per line, indent to nest. |
 | AI Assist: next actions, blockers | **Manual tools** lists the branch's actionable blocks (in progress, overdue, nearest deadline, priority) and everything blocked, waiting, overdue or on hold, computed from your data. |
 | AI Assist: improve description, reorganize | **Edit description** jumps to the field; drag and drop or *Move to…* reorganizes. |
@@ -224,8 +228,9 @@ SQLite (WAL, foreign keys, transactions)
 - **Data layer:** `backend/db.py` owns the schema, versioned migrations (`PRAGMA user_version`), node insertion, status side effects, event recording and the dependency rules (cycle checks over both `depends_on` and `blocks`, no prerequisites between a block and its own ancestors or descendants, and moves that would create one are refused).
 - **Tree engine:** `backend/tree.py` loads all nodes once per request and computes hierarchy, progress and counts in memory, iteratively, so deep trees never hit recursion limits.
 - **Execution and planning:** `backend/workspace.py` serves dependency detail, activity, project resume, next actions, the journal, daily and weekly plans, weekly goals and capture. No AI.
+- **Quick capture:** `backend/capture_rules.py` reads an entry offline (category, matching block, proposed action); `backend/captures.py` stores entries, applies approved actions, reverts them and serves the timeline.
 - **AI service:** prompts live in `backend/prompts.py`; `backend/ai.py` is the one provider-independent client (Groq or Claude, strict structured outputs) that returns parsed proposals; `backend/tree_builder.py` repairs and validates generated trees (unknown parents, loops, depth, type order, dates, dependency cycles) and persists approved trees in one transaction; `backend/ai_routes.py` exposes the endpoints. The AI never writes to the database: only the approval endpoints do, after the user confirms.
-- **Frontend (`frontend/v2/`):** `core.js` (API, store, optimistic updates with rollback, undo), `tree-layout.mjs` (tidy horizontal layout and orthogonal connectors), `tree-view.js` (SVG rendering with viewport culling, zoom/pan/fit, minimap, drag and drop, inline editing, dependency overlay), `panel.js` (control panel tabs), `views.js` (resume, focus, Today, Week, Journal, outline), `dialogs.js` (generate preview, capture, settings, trash, export/import), `app.js` (sign-in, routing, keyboard).
+- **Frontend (`frontend/v2/`):** `core.js` (API, store, optimistic updates with rollback, undo), `tree-layout.mjs` (tidy horizontal layout and orthogonal connectors), `tree-view.js` (SVG rendering with viewport culling, zoom/pan/fit, minimap, drag and drop, inline editing, dependency overlay), `panel.js` (control panel tabs), `views.js` (resume, focus, Today, Week, Journal, outline), `dialogs.js` (generate preview, settings, trash, export/import), `capture.js` and `capture-queue.mjs` (quick capture, offline queue), `inbox.js` (Inbox and timeline), `app.js` (sign-in, routing, keyboard).
 - **Performance:** only cards inside the viewport (plus a margin) are drawn, so a 1,135-block project opens in about 40 ms and pans smoothly; updates are applied locally first and synced in the background instead of reloading everything.
 - **Authentication:** one Argon2id password hash, sliding server-side sessions, HTTP-only cookies, an independent CSRF token and bounded login attempts. A strict Content Security Policy (`script-src 'self'; style-src 'self'`) forbids inline scripts and styles.
 - **Insights engine:** `backend/insights.py` computes rankings, forecasts, patterns, TF-IDF similarity and duration estimates in memory. Read-only.
@@ -238,6 +243,7 @@ SQLite (WAL, foreign keys, transactions)
 | `dependencies` | Typed edges independent of the hierarchy: `depends_on`, `blocks`, `related`. |
 | `events` | Append-only activity history (creation, status changes, edits, moves, plan additions, deletions with restorable snapshots). |
 | `journal_entries` | Journal notes per project, optionally linked to a block (`accomplished`, `decision`, `problem`, `solution`, `next_step`, `observation`, `note`). |
+| `captures` | Everything typed into quick capture: original and edited text, category, state (`inbox`, `processed`, `archived`), the suggestion, and what was done with it. Client-generated IDs make retries safe. |
 | `plan_items` | Daily plan references to existing blocks (`node_id`, `plan_date`, `position`); never copies. |
 | `weekly_goals` | Weekly objectives, optionally linked to a project. |
 
@@ -303,6 +309,11 @@ All endpoints are under `/api`; request/response bodies are JSON.
 | `GET /api/plan/day`, `POST /api/plan/items`, `DELETE /api/plan/items/{id}`, `POST /api/plan/reorder`, `POST /api/plan/rollover` | Daily plan (references to blocks), carry-over of unfinished items. |
 | `GET /api/plan/week`, `POST/PATCH/DELETE /api/plan/goals` | Weekly plan, objectives and per-project progress. |
 | `POST /api/capture` | Save one captured task (to a parent, or the Inbox), optionally planned for today. No AI. |
+| `POST /api/captures`, `GET /api/captures` | Save an entry as typed (idempotent by `id`, no AI); search and filter entries. |
+| `PATCH`, `DELETE /api/captures/{id}` | Edit the text or category; delete (recoverable). |
+| `POST /api/captures/{id}/interpret`, `/apply`, `/reopen` | Ask AI for a proposal; carry out one approved action; undo it and return the entry to the Inbox. |
+| `POST /api/captures/bulk` | File, recategorize, archive, delete or reopen many entries. |
+| `GET /api/timeline` | Entries, journal and block changes in time order, filtered by project and outcome. |
 | `POST /api/ai/generate-tree` | Generate a validated project tree proposal. Never saves. |
 | `POST /api/trees/apply` | Save an approved tree (new project or under a block) in one transaction, with dependency validation. |
 | `POST /api/ai/quick-task` | Draft one task from a sentence (AI or offline rules), with clarification when ambiguous. Never saves. |
@@ -323,7 +334,10 @@ frontend/v2/outline.mjs      manual tree building: indented outline to a typed t
 frontend/v2/tree-view.js     SVG tree: culling, zoom/pan/fit, minimap, drag and drop, inline add/rename, search
 frontend/v2/panel.js         control panel: Overview, Dependencies, Activity, AI Assist
 frontend/v2/views.js         project resume, focus mode, Today, Week, Journal, outline checklist
-frontend/v2/dialogs.js       AI tree preview, quick capture, AI settings, settings, trash, export/import, shortcuts
+frontend/v2/dialogs.js       AI tree preview, AI settings, settings, trash, export/import, shortcuts
+frontend/v2/capture.js       quick capture, suggestions, task details
+frontend/v2/capture-queue.mjs offline queue for captured entries
+frontend/v2/inbox.js         Inbox and timeline
 frontend/v2/app.js           sign-in, data loading, project switching, views and keyboard shortcuts
 ```
 
@@ -358,7 +372,7 @@ The UI is vanilla JavaScript ES modules with no build step and no framework, mat
 
 Run everything with `make test` (also run by GitHub Actions on every push).
 
-- **Backend (`pytest`, 145 tests):** `test_tracker.py` and `test_features.py` (hierarchy, progress, history, trash, export/import, sessions, backups); `test_v2_data.py` (V1→V2 migration, mixed-kind cycles, parent/child dependency rules, move checks, completion timestamps, effort fields, work-item progress); `test_v2_workspace.py` (dependency detail, activity, resume, journal, daily and weekly plans, rollover, capture and the Inbox, all with the AI client forced to fail to prove no model calls); `test_v2_ai.py` (tree generation repair and validation, approval in one transaction, quick task with clarification, assist actions, invented IDs rejected); `test_ai_insights.py` (local ML and provider handling); `test_ai_fallback.py` (Claude first with Groq as backup, both failing, no backup for refusals or an explicit provider, offline weekly review).
-- **Frontend (`node --test tests/test_v2_frontend.mjs`):** layout correctness and speed on deep and wide trees, connectors, type mapping, progress parity with the server, the shared store, error formatting, module import consistency and the no-inline-styles CSP rule.
+- **Backend (`pytest`, 184 tests):** `test_tracker.py` and `test_features.py` (hierarchy, progress, history, trash, export/import, sessions, backups); `test_v2_data.py` (V1→V2 migration, mixed-kind cycles, parent/child dependency rules, move checks, completion timestamps, effort fields, work-item progress); `test_v2_workspace.py` (dependency detail, activity, resume, journal, daily and weekly plans, rollover, capture and the Inbox, all with the AI client forced to fail to prove no model calls); `test_v2_ai.py` (tree generation repair and validation, approval in one transaction, quick task with clarification, assist actions, invented IDs rejected); `test_ai_insights.py` (local ML and provider handling); `test_ai_fallback.py` (Claude first with Groq as backup, both failing, no backup for refusals or an explicit provider, offline weekly review). `test_captures.py` (categories, matching, idempotent saving, apply and undo, AI failure, bulk, timeline, trash and export).
+- **Frontend (`node --test tests/test_v2_frontend.mjs`):** layout correctness and speed on deep and wide trees, connectors, type mapping, progress parity with the server, the shared store, the offline capture queue, error formatting, module import consistency and the no-inline-styles CSP rule.
 - **Browser checks (Playwright, run during development):** sign-in, keyboard navigation, inline add/rename, complete and undo, dependency linking, journal entries, drag and drop, search, outline bulk marking, focus mode, capture, Today/Week/Journal, real Groq tree generation and AI Assist, a 1,135-block project, and dark, light and phone layouts.
 

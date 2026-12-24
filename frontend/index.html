@@ -41,12 +41,11 @@
         </nav>
         <form id="header-capture" class="header-capture" autocomplete="off">
           <label class="sr-only" for="header-capture-input">Quick capture</label>
-          <input id="header-capture-input" maxlength="1000" placeholder="Capture a task: Write report tomorrow !high 2h" enterkeyhint="go">
+          <input id="header-capture-input" maxlength="5000" placeholder="Capture anything…" enterkeyhint="done">
           <kbd aria-hidden="true">Q</kbd>
         </form>
         <div class="topbar-actions">
           <div id="header-stats" class="header-stats"></div>
-          <button id="capture-button" type="button" class="button capture" title="Quick capture (Q)">＋ Capture <kbd>Q</kbd></button>
           <button id="generate-button" type="button" class="button ai" title="Build a project tree with AI, or from your own outline">✦<span class="button-label"> Generate</span></button>
           <div class="menu-wrap">
             <button id="more-button" type="button" class="icon-button" aria-haspopup="true" aria-expanded="false" aria-label="More">⋯</button>
@@ -133,6 +132,7 @@
         <section id="view-today" class="view hidden" aria-label="Today"></section>
         <section id="view-week" class="view hidden" aria-label="Week"></section>
         <section id="view-journal" class="view hidden" aria-label="Journal"></section>
+        <section id="view-inbox" class="view hidden" aria-label="Inbox and timeline"></section>
       </main>
     </div>
 
@@ -176,16 +176,28 @@
       </div>
     </dialog>
 
-    <dialog id="capture-dialog" class="dialog" aria-labelledby="capture-heading">
-      <header class="dialog-head"><h2 id="capture-heading">Quick capture</h2><button type="button" class="icon-button" data-close aria-label="Close">×</button></header>
-      <form id="capture-form" class="dialog-body">
+    <button id="capture-fab" type="button" class="capture-fab hidden" aria-label="Quick capture" title="Quick capture"><span aria-hidden="true">＋</span> Capture <kbd class="capture-keys" aria-hidden="true"></kbd></button>
+
+    <dialog id="capture-dialog" class="dialog capture-dialog" aria-label="Quick capture">
+      <form id="capture-form" class="dialog-body" autocomplete="off">
         <div class="capture-input">
-          <input name="text" maxlength="1000" autocomplete="off" placeholder="e.g. Complete model evaluation tomorrow with high priority" aria-label="Describe the task">
-          <button type="button" class="button" data-capture-draft>Review ↵</button>
+          <input name="text" maxlength="5000" placeholder="Capture anything…" aria-label="Capture anything" enterkeyhint="done">
+          <button type="submit" class="button primary">Save <kbd aria-hidden="true">↵</kbd></button>
         </div>
-        <label class="inline-check small"><input type="checkbox" name="use_ai"> <span id="capture-ai-label">Understand with AI</span></label>
-        <p class="muted small">Tips: <code>tomorrow</code>, <code>by friday</code>, <code>!high</code>, <code>#tag</code>, <code>2h</code>, <code>@project</code>. Leave the place empty to drop it in the Inbox.</p>
+        <div class="capture-kinds" role="group" aria-label="Category (optional)">
+          <button type="button" class="chip-button" data-capture-kind="task" aria-pressed="false">Task</button>
+          <button type="button" class="chip-button" data-capture-kind="idea" aria-pressed="false">Idea</button>
+          <button type="button" class="chip-button" data-capture-kind="completed" aria-pressed="false">Completed</button>
+          <button type="button" class="chip-button" data-capture-kind="blocker" aria-pressed="false">Blocker</button>
+          <button type="button" class="chip-button" data-capture-kind="note" aria-pressed="false">Note</button>
+          <button type="button" class="text-link small capture-more" data-capture-draft>Add details…</button>
+        </div>
         <div id="capture-review" class="capture-review hidden"></div>
+        <div id="capture-recent-box" class="capture-recent hidden">
+          <div class="capture-recent-head"><span class="field-label">Recent</span><button type="button" class="text-link small" data-open-inbox>Open Inbox</button></div>
+          <ul id="capture-recent"></ul>
+        </div>
+        <label id="capture-ai" class="inline-check small hidden"><input type="checkbox" name="use_ai"> <span id="capture-ai-label"></span></label>
       </form>
     </dialog>
 

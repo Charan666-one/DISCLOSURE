@@ -543,9 +543,14 @@ _EVENT_OUTCOME = """CASE WHEN e.event_type = 'status.changed' AND e.to_value = '
 @router.get("/timeline")
 def timeline(project_id: str | None = Query(default=None, max_length=200),
              outcome: Literal["all", "completed", "planned", "blocked", "note"] = "all",
-             before: str | None = Query(default=None, max_length=40),
+             before: str | None = Query(default=None, max_length=300),
              limit: int = Query(default=60, ge=1, le=200)) -> dict[str, Any]:
-    """Everything recorded, newest first, with planned and finished work kept apart."""
+    """Everything recorded, newest first, with planned and finished work kept apart.
+
+    ``before`` is the ``next_before`` of the previous page: the time of its last item and, because
+    many things can be recorded at the same instant, which item that was. A bare time also works.
+    """
+    before_time, _, before_key = (before or "").partition("|")
     with connect() as connection:
         tree = NodeTree.load(connection)
         scope = ""
@@ -557,34 +562,38 @@ def timeline(project_id: str | None = Query(default=None, max_length=200),
             connection.executemany("INSERT INTO scope VALUES (?)", [(item,) for item in scope_ids])
             scope = "SELECT id FROM scope"
 
-        def fetch(sql: str, time_column: str, outcome_sql: str, scope_sql: str) -> list[sqlite3.Row]:
+        def fetch(sql: str, source: str, time_column: str, outcome_sql: str, scope_sql: str) -> list[sqlite3.Row]:
             clauses, params = [], []
-            if before:
+            key = f"'{source}:' || {time_column.split('.')[0]}.id"
+            if before_key:
+                clauses.append(f"({time_column} < ? OR ({time_column} = ? AND {key} < ?))")
+                params += [before_time, before_time, before_key]
+            elif before_time:
                 clauses.append(f"{time_column} < ?")
-                params.append(before)
+                params.append(before_time)
             if outcome != "all":
                 clauses.append(f"{outcome_sql} = ?")
                 params.append(outcome)
             if scope:
                 clauses.append(scope_sql)
             extra = "".join(f" AND {clause}" for clause in clauses)
-            return connection.execute(f"{sql}{extra} ORDER BY {time_column} DESC LIMIT ?", (*params, limit + 1)).fetchall()
+            return connection.execute(f"{sql}{extra} ORDER BY {time_column} DESC, {key} DESC LIMIT ?", (*params, limit + 1)).fetchall()
 
         captured = fetch(
             f"SELECT c.*, {_CAPTURE_OUTCOME} AS outcome FROM captures c LEFT JOIN nodes n ON n.id = c.node_id "
-            "WHERE c.deleted_at IS NULL", "c.captured_at", _CAPTURE_OUTCOME,
+            "WHERE c.deleted_at IS NULL", "capture", "c.captured_at", _CAPTURE_OUTCOME,
             f"(c.node_id IN ({scope}) OR c.project_id IN ({scope}))")
         journal = fetch(
             f"SELECT j.*, {_JOURNAL_OUTCOME} AS outcome FROM journal_entries j "
             "WHERE NOT EXISTS (SELECT 1 FROM captures c WHERE c.journal_id = j.id AND c.deleted_at IS NULL)",
-            "j.created_at", _JOURNAL_OUTCOME, f"(j.project_id IN ({scope}) OR j.node_id IN ({scope}))")
+            "journal", "j.created_at", _JOURNAL_OUTCOME, f"(j.project_id IN ({scope}) OR j.node_id IN ({scope}))")
         events = fetch(
             f"SELECT e.*, {_EVENT_OUTCOME} AS outcome FROM events e LEFT JOIN nodes n ON n.id = e.node_id "
             f"WHERE e.node_id IS NOT NULL AND e.note <> '{EVENT_NOTE}' AND (e.event_type = 'status.changed' OR "
             "(e.event_type = 'node.created' AND n.node_type <> 'inbox' AND (e.note IN ('', 'captured to inbox') OR n.parent_id IS NULL))) "
             "AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.node_id = e.node_id AND c.action = 'create_task' "
             "AND e.event_type = 'node.created')",
-            "e.created_at", _EVENT_OUTCOME, f"e.node_id IN ({scope})")
+            "event", "e.created_at", _EVENT_OUTCOME, f"e.node_id IN ({scope})")
         items = [{**capture_item(row, tree), "type": "capture", "outcome": row["outcome"], "at": row["captured_at"]}
                  for row in captured]
         for row in journal:
@@ -598,13 +607,44 @@ def timeline(project_id: str | None = Query(default=None, max_length=200),
             items.append({**event_item(row), "type": "event", "outcome": row["outcome"], "at": row["created_at"],
                           "text": row["node_title"], "node": place, "project_id": place["project_id"],
                           "project_title": tree.rows[place["project_id"]]["title"]})
-    items.sort(key=lambda item: item["at"], reverse=True)
+    items.sort(key=lambda item: (item["at"], f"{item['type']}:{item['id']}"), reverse=True)
     more = len(items) > limit
     items = items[:limit]
-    return {"items": items, "next_before": items[-1]["at"] if more and items else None}
+    last = items[-1] if more else None
+    return {"items": items, "next_before": f"{last['at']}|{last['type']}:{last['id']}" if last else None}
 
 
 # ---------------------------------------------------------------- export / import
+class ImportProposal(BaseModel):
+    """A pending suggestion. Its block ids point into the same export."""
+
+    source: Literal["rules", "ai"] = "rules"
+    provider: str | None = Field(default=None, max_length=200)
+    action: Literal["none", "create_task", "complete_node", "block_node", "update_node", "journal", "link", "plan"] = "none"
+    node_id: str | None = Field(default=None, max_length=200)
+    parent_id: str | None = Field(default=None, max_length=200)
+    title: str = Field(default="", max_length=MAX_TEXT)
+    description: str = Field(default="", max_length=MAX_TEXT)
+    priority: int = Field(default=3, ge=1, le=5)
+    due_date: date | None = None
+    estimate_hours: float | None = Field(default=None, ge=0, le=100000)
+    tags: list[str] = Field(default_factory=list, max_length=100)
+    candidates: list[str] = Field(default_factory=list, max_length=20)
+    question: str = Field(default="", max_length=1000)
+    reason: str = Field(default="", max_length=1000)
+
+    def remapped(self, id_map: dict[str, str]) -> dict[str, Any]:
+        """Pointing at the imported copies; without its block a suggestion has nothing to act on."""
+        values = self.model_dump(mode="json")
+        values["node_id"] = id_map.get(self.node_id or "")
+        values["parent_id"] = id_map.get(self.parent_id or "")
+        values["candidates"] = [id_map[item] for item in self.candidates if item in id_map]
+        needs_node = self.action in {"complete_node", "block_node", "update_node", "journal", "link"}
+        if (needs_node and not values["node_id"]) or (self.parent_id and not values["parent_id"]):
+            values.update(action="none", node_id=None, parent_id=None)
+        return values
+
+
 class ImportCapture(BaseModel):
     id: str = Field(min_length=8, max_length=64)
     original_text: str = Field(min_length=1, max_length=MAX_TEXT)
@@ -618,6 +658,10 @@ class ImportCapture(BaseModel):
     captured_day: str = Field(min_length=10, max_length=10)
     captured_at: str = Field(max_length=40)
     processed_at: str | None = Field(default=None, max_length=40)
+    proposal: ImportProposal | None = None  # absent in older exports
+    ai_state: Literal["none", "done", "failed"] = "none"
+    ai_note: str = Field(default="", max_length=2000)
+    context_project_id: str | None = Field(default=None, max_length=200)
 
     @field_validator("text", "original_text")
     @classmethod
@@ -629,7 +673,7 @@ class ImportCapture(BaseModel):
 
 def export_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     columns = ", ".join(ImportCapture.model_fields)
-    return [dict(row) for row in connection.execute(
+    return [{**dict(row), "proposal": json_value(row["proposal"]) or None} for row in connection.execute(
         f"SELECT {columns} FROM captures WHERE deleted_at IS NULL ORDER BY captured_at, id")]
 
 
@@ -638,7 +682,9 @@ def import_rows(connection: sqlite3.Connection, rows: list[ImportCapture], id_ma
     imported = 0
     for item in rows:
         values = {**item.model_dump(), "captured_at": _captured_time(item.captured_at), "updated_at": utc_now(),
-                  "node_id": id_map.get(item.node_id or ""), "project_id": id_map.get(item.project_id or "")}
+                  "node_id": id_map.get(item.node_id or ""), "project_id": id_map.get(item.project_id or ""),
+                  "context_project_id": id_map.get(item.context_project_id or ""),
+                  "proposal": encode(item.proposal.remapped(id_map)) if item.proposal else "{}"}
         imported += connection.execute(
             f"INSERT OR IGNORE INTO captures ({', '.join(values)}) VALUES ({','.join('?' for _ in values)})",
             tuple(values.values()),

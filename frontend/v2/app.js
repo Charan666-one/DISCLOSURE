@@ -1,14 +1,16 @@
 // App shell: sign-in, loading, project switching, view routing and keyboard.
 import {
-  $, $$, CHILD_TYPE, dayParams, emit, escapeHtml, inbox, isTyping, node, on, parentId, pct, projectOf, projects, recompute,
+  $, $$, CHILD_TYPE, DONE_STATUSES, dayParams, emit, escapeHtml, inbox, isTyping, node, on, parentId, pct, projectOf, projects, recompute,
   request, authRequest, savePref, setCsrf, setRoots, state, toast, typeOf, undoLatest,
 } from "./core.js";
 import * as tree from "./tree-view.js";
 import * as panel from "./panel.js";
 import * as views from "./views.js";
 import * as dialogs from "./dialogs.js";
+import * as capture from "./capture.js";
+import * as inboxView from "./inbox.js";
 
-const VIEWS = ["workspace", "today", "week", "journal"];
+const VIEWS = ["workspace", "today", "week", "journal", "inbox"];
 // Phones open the checklist (easier to tap) unless the user already picked a mode.
 const savedMode = localStorage.getItem("disclosure-workspace-mode");
 state.workspaceMode = savedMode ? (savedMode === "outline" ? "outline" : "tree") : (matchMedia("(max-width: 767px)").matches ? "outline" : "tree");
@@ -30,6 +32,8 @@ async function bootstrap() {
 
 function showLogin(message = "") {
   $("#app").classList.add("hidden");
+  $("#capture-fab").classList.add("hidden");
+  $("#capture-dialog").close();
   $("#login-screen").classList.remove("hidden");
   $("#login-error").textContent = message;
   state.roots = [];
@@ -40,9 +44,12 @@ function showLogin(message = "") {
 async function showApp() {
   $("#login-screen").classList.add("hidden");
   $("#app").classList.remove("hidden");
+  $("#capture-fab").classList.remove("hidden");
   loadAiStatus();
   await refresh({ initial: true });
   setView(VIEWS.includes(state.view) ? state.view : "workspace", { initial: true });
+  capture.refreshCount();
+  capture.syncQueue();
 }
 
 async function submitLogin(event) {
@@ -115,6 +122,7 @@ async function refresh({ initial = false } = {}) {
       if (state.workspaceMode === "outline") views.renderOutline();
       // The open project can change here (it was deleted, or undone): refresh its summary strip too.
       if (!initial && state.projectId !== previousProject) views.loadResume();
+      emit("tree-loaded");
       updateStats();
     } catch (error) {
       if (error.status !== 401) {
@@ -155,9 +163,17 @@ function renderProjects() {
     + (box ? `<option value="${escapeHtml(box.id)}"${box.id === state.projectId ? " selected" : ""}>📥 Inbox (${box.children.length})</option>` : "")
     + (list.length || box ? "" : '<option value="">No projects yet</option>');
   const project = node(state.projectId);
-  $("#inbox-badge").textContent = box?.children.length ? String(box.children.length) : "";
-  $("#inbox-badge").classList.toggle("hidden", !box?.children.length);
+  updateInboxBadge();
   document.title = project ? `${project.title} · DISCLOSURE` : "DISCLOSURE";
+}
+
+/** Entries waiting to be organized, plus captured tasks that have no project yet. */
+function updateInboxBadge() {
+  const unfiled = (inbox()?.children || []).filter((item) => !DONE_STATUSES.has(item.status)).length;
+  const count = state.inboxCount + unfiled + capture.queue.items().length;
+  $("#inbox-badge").textContent = count ? String(count) : "";
+  $("#inbox-badge").classList.toggle("hidden", !count);
+  $("#inbox-button").setAttribute("aria-label", count ? `Open the Inbox, ${count} to organize` : "Open the Inbox");
 }
 
 function openProject(id, { keepSelection = false } = {}) {
@@ -210,7 +226,8 @@ function setView(name, { initial = false } = {}) {
     button.setAttribute("aria-current", active ? "page" : "false");
   }
   $("#workspace").classList.toggle("hidden", name !== "workspace");
-  for (const view of ["today", "week", "journal"]) $(`#view-${view}`).classList.toggle("hidden", name !== view);
+  $("#inbox-button").classList.toggle("active", name === "inbox");
+  for (const view of ["today", "week", "journal", "inbox"]) $(`#view-${view}`).classList.toggle("hidden", name !== view);
   $("#views").classList.toggle("hidden", name === "workspace");
   if (name === "workspace") {
     applyWorkspaceMode();
@@ -220,6 +237,7 @@ function setView(name, { initial = false } = {}) {
   if (name === "today") views.renderToday();
   if (name === "week") views.renderWeek();
   if (name === "journal") views.renderJournal();
+  if (name === "inbox") inboxView.renderInbox();
 }
 
 function applyWorkspaceMode() {
@@ -241,7 +259,7 @@ function toggleWorkspaceMode() {
 function applyTheme() {
   const dark = state.theme === "dark" || (state.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0f1115" : "#f6f7f9");
+  $('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0a2b31" : "#0d3b43");
   tree.scheduleRender();
 }
 
@@ -263,34 +281,21 @@ function moveSelection(key) {
   const id = state.selectedId;
   const item = node(id);
   if (!item) { tree.select(state.projectId); return; }
-  const order = state.workspaceMode === "outline" ? outlineOrder() : tree.visibleOrder();
-  const parent = parentId(id);
   if (state.workspaceMode === "outline" && (key === "ArrowUp" || key === "ArrowDown")) {
-    const index = order.indexOf(id);
-    const next = order[index + (key === "ArrowDown" ? 1 : -1)];
+    const order = outlineOrder();
+    const next = order[order.indexOf(id) + (key === "ArrowDown" ? 1 : -1)];
     if (next) tree.select(next, { center: false });
     views.renderOutline();
     $(`[data-row="${CSS.escape(state.selectedId)}"]`)?.scrollIntoView({ block: "nearest" });
     return;
   }
-  if (key === "ArrowRight") {
-    if (item.children.length && tree.isCollapsed(id)) tree.toggleCollapse(id, false);
-    else if (item.children.length) tree.select(item.children[0].id);
-  } else if (key === "ArrowLeft") {
-    if (item.children.length && !tree.isCollapsed(id)) tree.toggleCollapse(id, true);
-    else if (parent) tree.select(parent);
-  } else if (key === "ArrowDown" || key === "ArrowUp") {
-    const siblings = parent ? node(parent).children : [];
-    const index = siblings.indexOf(item);
-    const next = siblings[index + (key === "ArrowDown" ? 1 : -1)];
-    if (next) tree.select(next.id);
-    else {
-      // Jump to the visually adjacent block in the tree order.
-      const position = order.indexOf(id);
-      const target = order[position + (key === "ArrowDown" ? 1 : -1)];
-      if (target) tree.select(target);
-    }
+  if (state.workspaceMode === "outline") {
+    const parent = parentId(id);
+    if (key === "ArrowRight" && item.children.length) tree.select(item.children[0].id);
+    if (key === "ArrowLeft" && parent) tree.select(parent);
+    return;
   }
+  tree.moveSelection(key);
 }
 
 function outlineOrder() {
@@ -300,7 +305,9 @@ function outlineOrder() {
 let pendingG = 0;
 function onKeydown(event) {
   const key = event.key;
-  if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "k") { event.preventDefault(); dialogs.openCapture(); return; }
+  if ($("#app").classList.contains("hidden")) return; // signed out
+  const mod = event.ctrlKey || event.metaKey;
+  if ((mod && key.toLowerCase() === "k") || (mod && event.shiftKey && event.code === "Space")) { event.preventDefault(); if (!event.repeat) capture.openCapture(); return; }
   if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "z" && !isTyping(event.target)) { event.preventDefault(); undoLatest(); return; }
   if (document.querySelector("dialog[open]")) return;
   if (key === "Escape" && state.focusId) { views.closeFocus(); return; }
@@ -311,14 +318,14 @@ function onKeydown(event) {
   if (state.focusId) return;
   if (Date.now() - pendingG < 900) {
     pendingG = 0;
-    const target = { t: "today", w: "week", j: "journal", p: "workspace" }[key.toLowerCase()];
+    const target = { t: "today", w: "week", j: "journal", i: "inbox", p: "workspace" }[key.toLowerCase()];
     if (target) { event.preventDefault(); setView(target); }
     return;
   }
   const lower = key.length === 1 ? key.toLowerCase() : key;
   if (lower === "g") { pendingG = Date.now(); return; }
   if (lower === "?") { dialogs.openShortcuts(); return; }
-  if (lower === "q") { event.preventDefault(); dialogs.openCapture(); return; }
+  if (lower === "q") { event.preventDefault(); capture.openCapture(); return; }
   if (state.view !== "workspace") return;
   const id = state.selectedId;
   const handled = () => event.preventDefault();
@@ -363,20 +370,22 @@ function install() {
   panel.install();
   views.install();
   dialogs.install();
+  capture.install();
+  inboxView.install();
 
   document.addEventListener("keydown", onKeydown);
   $("#project-select").addEventListener("change", (event) => { openProject(event.target.value); setView("workspace"); });
-  $("#inbox-button").addEventListener("click", () => { const box = inbox(); if (box) { openProject(box.id); setView("workspace"); } else toast("The Inbox is empty. Press Q to capture something."); });
+  $("#inbox-button").addEventListener("click", () => setView("inbox"));
   $$("[data-view]").forEach((button) => button.addEventListener("click", () => setView(button.dataset.view)));
-  $("#capture-button").addEventListener("click", () => dialogs.openCapture());
-  $("#nav-capture").addEventListener("click", () => dialogs.openCapture());
+  $("#nav-capture").addEventListener("click", () => capture.openCapture());
   $("#header-capture").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = $("#header-capture-input");
-    const text = input.value.trim();
+    const text = input.value;
+    if (!text.trim()) { capture.openCapture(); return; }
     input.value = "";
     input.blur();
-    dialogs.openCapture(text, { review: Boolean(text) });
+    capture.saveEntry(text);
   });
   $("#header-capture-input").addEventListener("keydown", (event) => { if (event.key === "Escape") event.target.blur(); });
   $("#tree-status").addEventListener("click", (event) => {
@@ -446,13 +455,16 @@ function install() {
   on("plan-today", (id) => views.planToday(id));
   on("selected", () => { if (state.workspaceMode === "outline") views.renderOutline(); });
   on("project-removed", () => { state.projectId = projects()[0]?.id || null; refresh(); });
-  on("captured", () => refresh());
+  on("undo", (action) => undoLatest(action));
+  on("open-inbox", () => setView("inbox"));
+  on("inbox-count", updateInboxBadge);
+  on("captures-changed", updateInboxBadge);
   on("theme", applyTheme);
   on("mode", () => refresh());
   on("ai-status", applyAi);
   on("changed", () => { renderProjects(); });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (state.theme === "system") applyTheme(); });
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && state.loaded) refresh(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && state.loaded) { refresh(); capture.syncQueue(); } });
 }
 
 install();

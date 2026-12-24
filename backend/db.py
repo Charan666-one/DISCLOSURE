@@ -179,6 +179,33 @@ CREATE TABLE IF NOT EXISTS weekly_goals (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_weekly_goals_week ON weekly_goals(week_start, position);
+-- Universal quick capture: every entry exactly as typed, saved before anything interprets it.
+-- Rows are never removed by the app; deleting one sets deleted_at.
+CREATE TABLE IF NOT EXISTS captures (
+    id TEXT PRIMARY KEY,
+    original_text TEXT NOT NULL CHECK(length(trim(original_text)) > 0),
+    text TEXT NOT NULL CHECK(length(trim(text)) > 0),
+    kind TEXT NOT NULL CHECK(kind IN ('task','idea','completed','blocker','note')),
+    kind_source TEXT NOT NULL DEFAULT 'rules' CHECK(kind_source IN ('user','rules','ai')),
+    state TEXT NOT NULL DEFAULT 'inbox' CHECK(state IN ('inbox','processed','archived')),
+    ai_state TEXT NOT NULL DEFAULT 'none' CHECK(ai_state IN ('none','done','failed')),
+    ai_note TEXT NOT NULL DEFAULT '',
+    proposal TEXT NOT NULL DEFAULT '{}',
+    context_project_id TEXT,
+    project_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    journal_id TEXT REFERENCES journal_entries(id) ON DELETE SET NULL,
+    action TEXT,
+    action_data TEXT NOT NULL DEFAULT '{}',
+    captured_day TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    processed_at TEXT,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_captures_state ON captures(state, captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_captures_time ON captures(captured_at DESC);
+CREATE INDEX IF NOT EXISTS idx_captures_node ON captures(node_id);
 """
 
 # Columns added after the first release. ALTER TABLE ... ADD COLUMN keeps every

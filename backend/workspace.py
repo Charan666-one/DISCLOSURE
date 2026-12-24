@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.db import (
     JOURNAL_KINDS,
+    NODE_COLUMNS,
     OPEN_STATUSES,
     check_dependency,
     connect,
@@ -192,6 +193,75 @@ def require_project(connection: sqlite3.Connection, project_id: str) -> sqlite3.
     if row["parent_id"] is not None:
         raise HTTPException(status_code=422, detail="That block is not a project")
     return row
+
+
+# ---------------------------------------------------------- deletion
+def subtree_snapshot(connection: sqlite3.Connection, node_id: str) -> dict[str, Any]:
+    tree = NodeTree.load(connection)
+    ids = tree.subtree_ids(node_id)  # pre-order: parents precede children
+    placeholders = ",".join("?" for _ in ids)
+    dependencies = [
+        dict(row)
+        for row in connection.execute(
+            f"""SELECT source_id, target_id, kind, created_at FROM dependencies
+                WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})""",
+            (*ids, *ids),
+        )
+    ]
+    events = {
+        row["id"]: row["node_id"]
+        for row in connection.execute(
+            f"SELECT id, node_id FROM events WHERE node_id IN ({placeholders})", ids
+        )
+    }
+    journal = [
+        dict(row)
+        for row in connection.execute(
+            f"SELECT * FROM journal_entries WHERE project_id IN ({placeholders})", ids
+        )
+    ]
+    journal_links = {
+        row["id"]: row["node_id"]
+        for row in connection.execute(
+            f"SELECT id, node_id FROM journal_entries WHERE node_id IN ({placeholders})", ids
+        )
+    }
+    plan_items = [
+        dict(row)
+        for row in connection.execute(f"SELECT * FROM plan_items WHERE node_id IN ({placeholders})", ids)
+    ]
+    capture_links = [
+        dict(row)
+        for row in connection.execute(
+            f"""SELECT id, node_id, project_id FROM captures
+                WHERE node_id IN ({placeholders}) OR project_id IN ({placeholders})""",
+            (*ids, *ids),
+        )
+    ]
+    return {
+        "nodes": [{column: tree.rows[item][column] for column in NODE_COLUMNS} for item in ids],
+        "dependencies": dependencies,
+        "events": events,
+        "journal": journal,          # entries of a deleted project (removed with it)
+        "journal_links": journal_links,  # entries elsewhere that pointed at a deleted block
+        "plan_items": plan_items,
+        "capture_links": capture_links,
+    }
+
+
+def delete_subtree(connection: sqlite3.Connection, node_id: str) -> None:
+    """Move a block and everything under it to Recently deleted (restorable for 30 days)."""
+    node = get_node(connection, node_id)
+    snapshot = subtree_snapshot(connection, node_id)
+    record_event(
+        connection,
+        node_id,
+        node["title"],
+        "node.deleted",
+        from_value=snapshot,
+        to_value={"subtree_root": node_id, "node_count": len(snapshot["nodes"])},
+    )
+    connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
 
 
 # ---------------------------------------------------------- dependencies
@@ -833,43 +903,48 @@ class CapturePayload(BaseModel):
         return value
 
 
-@router.post("/capture", status_code=201)
-def capture(payload: CapturePayload) -> dict[str, Any]:
+def create_captured_node(connection: sqlite3.Connection, payload: CapturePayload) -> tuple[str, bool]:
+    """Insert the captured block inside the caller's transaction; returns (node id, went to the Inbox)."""
     title = payload.title.strip()
     if not title:
         raise HTTPException(status_code=422, detail="Type what you want to capture")
+    inbox = not payload.parent_id
+    if payload.parent_id:
+        get_node(connection, payload.parent_id)
+        parent_id = payload.parent_id
+    else:
+        parent_id = ensure_inbox(connection)
+    node_id = insert_node(
+        connection, title=title, description=payload.description, node_type=payload.node_type,
+        parent_id=parent_id, priority=payload.priority, due_date=payload.due_date,
+        estimate_hours=payload.estimate_hours, tags=[tag.strip() for tag in payload.tags if tag.strip()],
+        metadata={"source": f"capture:{payload.source}"},
+    )
+    record_event(connection, node_id, title, "node.created",
+                 to_value={"title": title, "parent_id": parent_id, "node_type": payload.node_type},
+                 note="captured to inbox" if inbox else "quick capture")
+    for prerequisite in payload.depends_on:
+        get_node(connection, prerequisite)
+        check_dependency(connection, node_id, prerequisite, "depends_on")
+        connection.execute(
+            "INSERT OR IGNORE INTO dependencies (source_id, target_id, kind, created_at) VALUES (?,?,?,?)",
+            (node_id, prerequisite, "depends_on", utc_now()),
+        )
+    if payload.plan_date:
+        connection.execute(
+            "INSERT INTO plan_items (id, node_id, plan_date, position, created_at) VALUES (?,?,?,?,?)",
+            (str(uuid.uuid4()), node_id, payload.plan_date,
+             connection.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM plan_items WHERE plan_date = ?",
+                                (payload.plan_date,)).fetchone()[0], utc_now()),
+        )
+    return node_id, inbox
+
+
+@router.post("/capture", status_code=201)
+def capture(payload: CapturePayload) -> dict[str, Any]:
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        inbox = False
-        if payload.parent_id:
-            get_node(connection, payload.parent_id)
-            parent_id = payload.parent_id
-        else:
-            parent_id = ensure_inbox(connection)
-            inbox = True
-        node_id = insert_node(
-            connection, title=title, description=payload.description, node_type=payload.node_type,
-            parent_id=parent_id, priority=payload.priority, due_date=payload.due_date,
-            estimate_hours=payload.estimate_hours, tags=[tag.strip() for tag in payload.tags if tag.strip()],
-            metadata={"source": f"capture:{payload.source}"},
-        )
-        record_event(connection, node_id, title, "node.created",
-                     to_value={"title": title, "parent_id": parent_id, "node_type": payload.node_type},
-                     note="captured to inbox" if inbox else "quick capture")
-        for prerequisite in payload.depends_on:
-            get_node(connection, prerequisite)
-            check_dependency(connection, node_id, prerequisite, "depends_on")
-            connection.execute(
-                "INSERT OR IGNORE INTO dependencies (source_id, target_id, kind, created_at) VALUES (?,?,?,?)",
-                (node_id, prerequisite, "depends_on", utc_now()),
-            )
-        if payload.plan_date:
-            connection.execute(
-                "INSERT INTO plan_items (id, node_id, plan_date, position, created_at) VALUES (?,?,?,?,?)",
-                (str(uuid.uuid4()), node_id, payload.plan_date,
-                 connection.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM plan_items WHERE plan_date = ?",
-                                    (payload.plan_date,)).fetchone()[0], utc_now()),
-            )
+        node_id, inbox = create_captured_node(connection, payload)
         tree = NodeTree.load(connection, "leaves")
         return {"node": tree.serialize(node_id, include_children=False), "inbox": inbox,
                 "project_id": tree.project_of(node_id)}

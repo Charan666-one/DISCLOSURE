@@ -37,7 +37,9 @@ from backend.backup import run_scheduled_backup
 from backend.insights import InsightEngine, parse_quick_add
 from backend.config import ROOT, load_settings, normalize_origin
 from backend.tree import NODE_ORDER, NodeTree, json_value
-from backend import ai_routes, workspace
+from backend import ai_routes, captures, workspace
+from backend.captures import ImportCapture
+from backend.workspace import delete_subtree
 from backend import db as _db
 from backend.db import (  # main.connect and main.db_path stay importable for tests and tools
     JOURNAL_KINDS,
@@ -964,17 +966,7 @@ def update_node(node_id: str, payload: NodeUpdate) -> JSONResponse:
 def delete_node(node_id: str) -> Response:
     with connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        node = get_node(connection, node_id)
-        snapshot = _subtree_snapshot(connection, node_id)
-        record_event(
-            connection,
-            node_id,
-            node["title"],
-            "node.deleted",
-            from_value=snapshot,
-            to_value={"subtree_root": node_id, "node_count": len(snapshot["nodes"])},
-        )
-        connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+        delete_subtree(connection, node_id)
     return Response(status_code=204)
 
 
@@ -1096,50 +1088,6 @@ def remove_dependency(
 TRASH_RETENTION_DAYS = 30
 
 
-def _subtree_snapshot(connection: sqlite3.Connection, node_id: str) -> dict[str, Any]:
-    tree = NodeTree.load(connection)
-    ids = tree.subtree_ids(node_id)  # pre-order: parents precede children
-    placeholders = ",".join("?" for _ in ids)
-    dependencies = [
-        dict(row)
-        for row in connection.execute(
-            f"""SELECT source_id, target_id, kind, created_at FROM dependencies
-                WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})""",
-            (*ids, *ids),
-        )
-    ]
-    events = {
-        row["id"]: row["node_id"]
-        for row in connection.execute(
-            f"SELECT id, node_id FROM events WHERE node_id IN ({placeholders})", ids
-        )
-    }
-    journal = [
-        dict(row)
-        for row in connection.execute(
-            f"SELECT * FROM journal_entries WHERE project_id IN ({placeholders})", ids
-        )
-    ]
-    journal_links = {
-        row["id"]: row["node_id"]
-        for row in connection.execute(
-            f"SELECT id, node_id FROM journal_entries WHERE node_id IN ({placeholders})", ids
-        )
-    }
-    plan_items = [
-        dict(row)
-        for row in connection.execute(f"SELECT * FROM plan_items WHERE node_id IN ({placeholders})", ids)
-    ]
-    return {
-        "nodes": [{column: tree.rows[item][column] for column in NODE_COLUMNS} for item in ids],
-        "dependencies": dependencies,
-        "events": events,
-        "journal": journal,          # entries of a deleted project (removed with it)
-        "journal_links": journal_links,  # entries elsewhere that pointed at a deleted block
-        "plan_items": plan_items,
-    }
-
-
 def _trash_rows(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=TRASH_RETENTION_DAYS)).isoformat()
     return connection.execute(
@@ -1242,6 +1190,14 @@ def restore_from_trash(event_id: str) -> dict[str, Any]:
             connection.execute(
                 "INSERT OR IGNORE INTO plan_items (id, node_id, plan_date, position, created_at) VALUES (?,?,?,?,?)",
                 (item["id"], item["node_id"], item["plan_date"], item["position"], item["created_at"]),
+            )
+        for link in snapshot.get("capture_links", []):
+            connection.execute(
+                """UPDATE captures SET
+                       node_id = COALESCE(node_id, (SELECT id FROM nodes WHERE id = ?)),
+                       project_id = COALESCE(project_id, (SELECT id FROM nodes WHERE id = ?))
+                   WHERE id = ?""",
+                (link["node_id"], link["project_id"], link["id"]),
             )
         links = dict(snapshot.get("events", {}))
         links[event_id] = root["id"]
@@ -1457,6 +1413,7 @@ def export_data(include_history: bool = True) -> JSONResponse:
             {**dict(row), "done": bool(row["done"])}
             for row in connection.execute("SELECT * FROM weekly_goals ORDER BY week_start, position")
         ]
+        captured = captures.export_rows(connection)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return JSONResponse(
         {
@@ -1469,6 +1426,7 @@ def export_data(include_history: bool = True) -> JSONResponse:
             "journal": journal,
             "plan_items": plan_items,
             "weekly_goals": weekly_goals,
+            "captures": captured,
         },
         headers={"Content-Disposition": f'attachment; filename="disclosure-export-{stamp}.json"'},
     )
@@ -1498,6 +1456,7 @@ class ImportPayload(BaseModel):
     nodes: list[ImportNode] = Field(min_length=1, max_length=20000)
     dependencies: list[ImportDependency] = Field(default_factory=list, max_length=50000)
     journal: list[ImportJournalEntry] = Field(default_factory=list, max_length=50000)
+    captures: list[ImportCapture] = Field(default_factory=list, max_length=50000)
 
 
 @app.post("/api/import", status_code=201)
@@ -1591,12 +1550,14 @@ def import_data(payload: ImportPayload) -> dict[str, Any]:
                  entry.kind, entry.body, entry.created_at or now, now),
             )
             imported_journal += 1
+        imported_captures = captures.import_rows(connection, payload.captures, id_map)
     return {
         "projects": [id_map[node.id] for node in children.get(None, [])],
         "nodes_imported": len(ordered),
         "dependencies_imported": imported_dependencies,
         "dependencies_skipped": skipped,
         "journal_imported": imported_journal,
+        "captures_imported": imported_captures,
     }
 
 
@@ -2185,6 +2146,7 @@ def create_children(node_id: str, payload: BulkChildrenPayload) -> dict[str, Any
 
 app.include_router(workspace.router)
 app.include_router(ai_routes.router)
+app.include_router(captures.router)
 
 
 @app.get("/")

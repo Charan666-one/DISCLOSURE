@@ -1,5 +1,5 @@
 // The visual project tree: the main workspace.
-// Horizontal tidy layout, orthogonal connectors, viewport culling for large
+// Vertical layout (root on top), orthogonal connectors, viewport culling for large
 // trees, zoom/pan/fit, minimap, search highlight, drag-and-drop reorder and
 // re-parenting, inline add/rename, and a dependency overlay.
 import {
@@ -7,7 +7,7 @@ import {
   isWaiting, node, on, parentId, pathOf, projectOf, pushUndo, recompute, reindex, relativeDue, request,
   savePref, scheduleSync, setStatuses, state, toast, typeOf,
 } from "./core.js";
-import { connectorPath, intersects, layoutTree } from "./tree-layout.mjs";
+import { connectorPath, intersects, layoutTree, neighbour } from "./tree-layout.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MIN_ZOOM = 0.2;
@@ -59,13 +59,19 @@ export function computeLayout() {
   const open = forcedOpen();
   view.layout = layoutTree(project, {
     isCollapsed: (id) => view.collapsed.has(id) && !open.has(id),
-    column: 296,
-    gap: 12,
   });
   return view.layout;
 }
 
-export function visibleOrder() { return view.layout?.order || []; }
+/** Arrow keys in the tree. Down on a collapsed block opens it. */
+export function moveSelection(key) {
+  const id = state.selectedId;
+  if (!view.layout || !id) return;
+  if (key === "ArrowDown" && node(id)?.children.length && isCollapsed(id)) { toggleCollapse(id, false); return; }
+  const next = neighbour(view.layout, id, key);
+  if (next) select(next);
+}
+
 export function isCollapsed(id) { return view.collapsed.has(id) && !forcedOpen().has(id); }
 
 // ---------------------------------------------------------------- rendering
@@ -89,7 +95,7 @@ export function render() {
   empty.classList.add("hidden");
   host.classList.remove("hidden");
   computeLayout();
-  if (view.fitPending) { view.fitPending = false; fitInitial(); }
+  if (view.fitPending) view.fitPending = !fitInitial();
   draw();
   drawMinimap(true);
 }
@@ -114,12 +120,16 @@ function draw() {
   for (const [from, to] of layout.edges) {
     const a = layout.positions.get(from);
     const b = layout.positions.get(to);
-    const box = { x: a.x, y: Math.min(a.y, b.y), w: b.x + b.w - a.x, h: Math.max(a.y + a.h, b.y + b.h) - Math.min(a.y, b.y) };
+    const left = Math.min(a.x, b.x);
+    const box = { x: left, y: a.y, w: Math.max(a.x + a.w, b.x + b.w) - left, h: b.y + b.h - a.y };
     if (!intersects(box, area)) continue;
     const child = node(to);
-    const done = child && DONE_STATUSES.has(child.status) ? " done" : "";
+    // Branches take the colour of the work they lead to; the liveliest is drawn last, on top.
+    const progress = state.progress.get(to) ?? 0;
+    const tone = child?.status === "completed" || progress >= 100 ? " done" : child?.status === "cancelled" ? " cancelled"
+      : child?.status === "in_progress" || progress > 0 ? " live" : "";
     const dim = searching && !matchSet.has(to) ? " dim" : "";
-    edgeParts.push(`<path class="edge${done}${dim}" d="${connectorPath(a, b)}"/>`);
+    edgeParts.push([tone === " done" ? 1 : tone === " live" ? 2 : 0, `<path class="edge${tone}${dim}" d="${connectorPath(a, b, { rowGap: layout.rowGap })}"/>`]);
   }
   const nodeParts = [];
   let count = 0;
@@ -129,7 +139,7 @@ function draw() {
     nodeParts.push(nodeMarkup(node(id), position, matchSet, searching));
     count += 1;
   }
-  $("#tree-edges").innerHTML = edgeParts.join("");
+  $("#tree-edges").innerHTML = edgeParts.sort((a, b) => a[0] - b[0]).map(([, path]) => path).join("");
   $("#tree-nodes").innerHTML = nodeParts.join("");
   drawDependencies();
   placeToolbar();
@@ -161,6 +171,7 @@ function nodeMarkup(item, p, matchSet, searching) {
   const classes = [
     "node", `type-${type}`, `status-${status}`,
     item.id === state.selectedId ? "selected" : "",
+    progress >= 100 ? "full" : "",
     DONE_STATUSES.has(status) || insideDone(item.id) ? "subdued" : "",
     waiting && status !== "blocked" ? "waiting" : "",
     searching ? (matchSet.has(item.id) ? "match" : "dim") : "",
@@ -168,8 +179,9 @@ function nodeMarkup(item, p, matchSet, searching) {
   ].filter(Boolean).join(" ");
   const titleLines = wrapTitle(item.title, p.w, type === "subtask" ? 1 : 2);
   const labelY = type === "subtask" ? 16 : 19;
-  const barY = p.h - 9;
-  const titleY = type === "subtask" ? 33 : titleLines.length > 1 ? labelY + 16 : Math.round((labelY + barY) / 2 + 5);
+  const showBar = type !== "subtask" && (!leaf || (progress > 0 && progress < 100));
+  const barY = leaf ? p.h - 7 : p.h - 17;
+  const titleY = type === "subtask" ? 33 : titleLines.length > 1 ? labelY + 16 : Math.round((labelY + (leaf ? p.h - 4 : barY)) / 2 + 5);
   const label = type === "project" || type === "inbox"
     ? `${TYPE_NAMES[type]} · ${done}/${total} done`
     : leaf ? TYPE_NAMES[type] : `${TYPE_NAMES[type]} · ${done}/${total}`;
@@ -184,15 +196,16 @@ function nodeMarkup(item, p, matchSet, searching) {
     : leafFlag && fits(leafFlag[1]) ? `<tspan class="node-flag ${leafFlag[0]}"> · ${leafFlag[1]}</tspan>` : "";
   const hidden = item.children.length && isCollapsed(item.id);
   const toggle = item.children.length
-    ? `<g class="node-toggle" data-action="toggle" transform="translate(${p.w},${p.h / 2})"><circle r="10"/><text y="4" text-anchor="middle">${hidden ? item.children.length : "−"}</text></g>` : "";
+    ? `<g class="node-toggle" data-action="toggle" transform="translate(${p.stem ? p.stem - p.x + 6 : p.w / 2},${p.h + 2})"><rect x="-13" y="-8.5" width="26" height="17" rx="8.5"/><text y="4" text-anchor="middle">${hidden ? `+${item.children.length}` : "−"}</text></g>` : "";
   const tick = type !== "project" && type !== "inbox"
-    ? `<g class="node-tick${status === "completed" ? " checked" : ""}" data-action="tick" transform="translate(${p.w - 20},${p.h - 18})"><circle r="8"/><path d="M-3.5 0.2l2.4 2.4 4.6-5"/></g>` : "";
-  const bar = type === "subtask" ? "" : `<rect class="bar-track" x="16" y="${p.h - 9}" width="${p.w - 92}" height="3" rx="1.5"/><rect class="bar-fill" x="16" y="${p.h - 9}" width="${Math.max(0, (p.w - 92) * progress / 100)}" height="3" rx="1.5"/>`;
-  const percent = type === "subtask" ? "" : `<text class="node-pct" x="${p.w - 36}" y="${p.h - 6}" text-anchor="end">${Math.round(progress)}%</text>`;
+    ? `<g class="node-tick${status === "completed" ? " checked" : ""}" data-action="tick" transform="translate(${p.w - 20},${p.h - 20})"><circle r="8"/><path d="M-3.5 0.2l2.4 2.4 4.6-5"/></g>` : "";
+  const barW = p.w - (type === "project" || type === "inbox" ? 72 : 96);
+  const bar = !showBar ? "" : `<rect class="bar-track" x="16" y="${barY}" width="${barW}" height="4" rx="2"/><rect class="bar-fill" x="16" y="${barY}" width="${Math.max(0, barW * progress / 100)}" height="4" rx="2"/>`;
+  const percent = !showBar || leaf ? "" : `<text class="node-pct" x="${p.w - (type === "project" || type === "inbox" ? 16 : 36)}" y="${barY + 6}" text-anchor="end">${Math.round(progress)}%</text>`;
   const diamond = type === "milestone" ? '<path class="milestone-mark" d="M16 13l4 4-4 4-4-4z"/>' : "";
   const labelX = type === "milestone" ? 26 : 16;
   return `<g class="${classes}" data-id="${escapeHtml(item.id)}" transform="translate(${p.x},${p.y})" role="treeitem" aria-selected="${item.id === state.selectedId}" aria-label="${escapeHtml(`${TYPE_NAMES[type]}: ${item.title}, ${STATUS_NAMES[status]}, ${Math.round(progress)}%`)}">
-<rect class="card" width="${p.w}" height="${p.h}" rx="${type === "subtask" ? 8 : 11}"/>
+<rect class="card" width="${p.w}" height="${p.h}" rx="${{ project: 14, inbox: 14, phase: 12, subtask: 8 }[type] || 10}"/>
 <rect class="status-pill" x="6" y="9" width="3" height="${p.h - 18}" rx="1.5"/>
 ${diamond}<text class="node-label" x="${labelX}" y="${labelY}">${escapeHtml(label.toUpperCase())}${flag}</text>${due}
 ${titleLines.map((line, index) => `<text class="node-title" x="16" y="${titleY + index * 15}">${escapeHtml(line)}</text>`).join("")}
@@ -262,28 +275,33 @@ function viewportMoved() {
   }
 }
 
+const TOP = 50; // room above the root for its toolbar
+
 export function fit(animate = true) {
   const layout = view.layout;
   if (!layout) return;
   const box = container().getBoundingClientRect();
   if (!box.width) return;
-  const padding = 56;
+  const padding = 40;
   const k = Math.min(1.1, Math.max(MIN_ZOOM, Math.min((box.width - padding * 2) / Math.max(layout.width, 1), (box.height - padding * 2) / Math.max(layout.height, 1))));
-  setViewport({ k, x: (box.width - layout.width * k) / 2, y: Math.max(padding / 2, (box.height - layout.height * k) / 2) }, animate);
+  setViewport({ k, x: (box.width - layout.width * k) / 2, y: TOP }, animate);
 }
 
-/** Opening a project: fit when the tree is readable that way, otherwise start at the root at a readable zoom. */
+/** False while the tree is hidden (outline mode), so the fit happens when it is first shown.
+ * Opening a project: fit across when that is readable, otherwise start at the root at a readable zoom. */
 function fitInitial() {
   const layout = view.layout;
-  if (!layout) return;
+  if (!layout) return false;
   const box = container().getBoundingClientRect();
-  if (!box.width) return;
-  const padding = 56;
-  const k = Math.min((box.width - padding * 2) / Math.max(layout.width, 1), (box.height - padding * 2) / Math.max(layout.height, 1));
-  if (k >= 0.72) { fit(false); return; }
+  if (!box.width) return false;
+  const padding = 40;
+  // The top matters most: a tree that fits across may continue below the fold.
+  const k = Math.min(1, (box.width - padding * 2) / Math.max(layout.width, 1));
+  if (k >= 0.62) { setViewport({ k, x: (box.width - layout.width * k) / 2, y: TOP }); return true; }
   const root = layout.positions.get(currentProject().id);
   const zoom = 0.8;
-  setViewport({ k: zoom, x: padding / 2 - root.x * zoom, y: box.height / 2 - (root.y + root.h / 2) * zoom });
+  setViewport({ k: zoom, x: box.width / 2 - (root.x + root.w / 2) * zoom, y: TOP });
+  return true;
 }
 
 export function zoomBy(factor, center) {
@@ -331,7 +349,11 @@ function drawMinimap(rebuild) {
   const canvas = $("#minimap");
   const layout = view.layout;
   if (!layout || layout.order.length < 12) { canvas.classList.add("hidden"); return; }
-  canvas.classList.remove("hidden");
+  // No map when everything is already on screen: it would only cover blocks.
+  const seen = worldViewport();
+  const allVisible = seen.x <= 0 && seen.y <= 0 && seen.x + seen.w >= layout.width && seen.y + seen.h >= layout.height;
+  canvas.classList.toggle("hidden", allVisible);
+  if (allVisible) { if (rebuild) minimapBase = null; return; }
   const width = canvas.width;
   const height = canvas.height;
   const context = canvas.getContext("2d");
@@ -357,7 +379,7 @@ function drawMinimap(rebuild) {
   context.clearRect(0, 0, width, height);
   context.drawImage(minimapBase, 0, 0);
   const visible = worldViewport();
-  context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#8b7cf6";
+  context.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#0b6470";
   context.lineWidth = 1.5;
   context.strokeRect(6 + visible.x * minimapScale, 6 + visible.y * minimapScale, visible.w * minimapScale, visible.h * minimapScale);
 }
@@ -384,7 +406,9 @@ function placeToolbar() {
   toolbar.querySelector('[data-action="sibling"]').classList.toggle("hidden", isRoot);
   toolbar.querySelector('[data-action="complete"]').classList.toggle("hidden", isRoot);
   const left = position.x * k + x;
-  const top = position.y * k + y + position.h * k + 6;
+  // Above the block, so the branches below stay visible; under it when there is no room.
+  const above = position.y * k + y - 35;
+  const top = above > 2 ? above : (position.y + position.h) * k + y + 14;
   toolbar.style.setProperty("--toolbar-x", `${Math.round(left)}px`);
   toolbar.style.setProperty("--toolbar-y", `${Math.round(top)}px`);
 }
@@ -627,7 +651,7 @@ function hitNode(point, exclude) {
   for (const id of view.layout.order) {
     if (exclude.has(id)) continue;
     const p = view.layout.positions.get(id);
-    if (point.x >= p.x && point.x <= p.x + p.w && point.y >= p.y - 6 && point.y <= p.y + p.h + 6) return { id, p };
+    if (point.x >= p.x - 6 && point.x <= p.x + p.w + 6 && point.y >= p.y - 6 && point.y <= p.y + p.h + 6) return { id, p };
   }
   return null;
 }
@@ -637,7 +661,8 @@ function dropPlan(point) {
   const hit = hitNode(point, drag.ids);
   if (!hit) return null;
   const isRoot = !parentId(hit.id);
-  const ratio = (point.y - hit.p.y) / hit.p.h;
+  // Blocks in a column are ordered top to bottom, branches in a row left to right.
+  const ratio = hit.p.rail !== undefined ? (point.y - hit.p.y) / hit.p.h : (point.x - hit.p.x) / hit.p.w;
   let zone = ratio < 0.28 ? "before" : ratio > 0.72 ? "after" : "inside";
   if (isRoot) zone = "inside";
   return { target: hit.id, zone, p: hit.p };
@@ -651,9 +676,8 @@ function showDropIndicator(plan) {
     indicator.setAttribute("class", "drop-inside");
     indicator.setAttribute("d", `M${p.x - 4} ${p.y - 4}h${p.w + 8}v${p.h + 8}h${-p.w - 8}z`);
   } else {
-    const y = zone === "before" ? p.y - 7 : p.y + p.h + 7;
     indicator.setAttribute("class", "drop-line");
-    indicator.setAttribute("d", `M${p.x} ${y}h${p.w}`);
+    indicator.setAttribute("d", p.rail !== undefined ? `M${p.x} ${zone === "before" ? p.y - 6 : p.y + p.h + 6}h${p.w}` : `M${zone === "before" ? p.x - 10 : p.x + p.w + 10} ${p.y}v${p.h}`);
   }
 }
 

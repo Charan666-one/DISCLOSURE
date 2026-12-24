@@ -20,6 +20,7 @@ import contextvars
 import importlib.util
 import logging
 import os
+import re
 import time
 from datetime import date, timedelta
 from functools import lru_cache
@@ -28,6 +29,7 @@ from typing import Any, Callable, Literal
 from backend.prompts import (  # noqa: F401  (re-exported for callers and tests)
     ASSIST_SYSTEMS,
     BREAKDOWN_SYSTEM,
+    CAPTURE_SYSTEM,
     PLAN_SYSTEM,
     QUICK_ADD_SYSTEM,
     QUICK_TASK_SYSTEM,
@@ -798,6 +800,81 @@ def quick_task(text: str, today: date, blocks: list[dict[str, str]], context: st
         "candidates": candidates if placement == "ambiguous" else [],
         "question": draft.clarification_question.strip()[:300] if placement == "ambiguous" else "",
         "plan_today": bool(draft.plan_today),
+    }
+
+
+# ------------------------------------------------------------- capture interpretation
+class CaptureReading(BaseModel):
+    kind: Literal["task", "idea", "completed", "blocker", "note"]
+    action: Literal["create_task", "complete_node", "block_node", "update_node", "link", "journal", "plan", "none"]
+    node_id: str | None
+    parent_id: str | None
+    title: str
+    description: str
+    priority: int
+    due_date: str | None
+    estimate_hours: float | None
+    candidate_ids: list[str]
+    question: str
+    reason: str
+
+
+# What an entry of each kind may lead to. A kind the user picked is never
+# reinterpreted, and only "completed" can lead to completing a block.
+CAPTURE_ACTIONS = {
+    "task": {"create_task", "update_node", "link", "plan", "none"},
+    "idea": {"create_task", "journal", "link", "none"},
+    "completed": {"complete_node", "journal", "link", "none"},
+    "blocker": {"block_node", "journal", "link", "create_task", "none"},
+    "note": {"journal", "link", "none"},
+}
+
+
+def interpret_capture(text: str, today: date, blocks: list[dict[str, Any]], context: str,
+                      chosen_kind: str | None = None) -> tuple[str, dict[str, Any]]:
+    """(kind, proposal) for one captured entry. Only the listed ``blocks`` can be referred to."""
+    # Short references instead of UUIDs: a third of the tokens, which matters on Groq's free tier.
+    by_ref = {f"b{index}": item for index, item in enumerate(blocks, 1)}
+    listing = "\n".join(f"- {ref} | {item['status']} | {item['path']}" for ref, item in by_ref.items())
+    prompt = (
+        f"{_date_context(today)}\nCurrent context: {context or 'none'}\n"
+        + (f"The person marked this entry as: {chosen_kind}. Keep that kind.\n" if chosen_kind else "")
+        + "\nExisting blocks (id | status | path, the first part of the path is the project):\n"
+        f"{listing or '(nothing yet)'}\n\n<entry>\n{text}\n</entry>"
+    )
+    reading = _call(CaptureReading, CAPTURE_SYSTEM, prompt, effort="low", max_tokens=2500)
+    kind = chosen_kind or reading.kind
+    action = reading.action if reading.action in CAPTURE_ACTIONS[kind] else "none"
+    node = by_ref.get(reading.node_id or "")
+    parent = by_ref.get(reading.parent_id or "")
+    candidates = [by_ref[ref]["id"] for ref in dict.fromkeys(reading.candidate_ids) if ref in by_ref][:5]
+    if action in {"complete_node", "block_node", "update_node"}:
+        if not node or node["is_project"] or node["status"] in {"completed", "cancelled"}:
+            action = "none" if not node else "journal" if kind in {"completed", "blocker"} else "link"
+    elif action in {"link", "journal"} and not node:
+        action = "none"
+    estimate = reading.estimate_hours
+    placed = node or parent
+
+    def readable(words: str) -> str:
+        """The references mean nothing to the person, so show titles if the model repeats one."""
+        named = re.sub(r"['“\"]?\b(b\d+)\b['”\"]?",
+                       lambda found: f"“{by_ref[found[1]]['path'].split(' / ')[-1]}”" if found[1] in by_ref else found[0], words)
+        return " ".join(named.split())[:300]
+
+    return kind, {
+        "source": "ai", "provider": served()["label"], "action": action,
+        "node_id": node["id"] if node and action not in {"create_task", "plan", "none"} else None,
+        "parent_id": parent["id"] if parent and action in {"create_task", "plan"} else None,
+        "title": (" ".join(reading.title.split()) or text.strip())[:300],
+        "description": reading.description.strip()[:5000],
+        "priority": min(5, max(1, int(reading.priority))),
+        "due_date": _valid_day(reading.due_date),
+        "estimate_hours": round(float(estimate), 2) if estimate and estimate > 0 else None,
+        "tags": [],
+        "candidates": [] if placed else candidates,
+        "question": readable(reading.question) if candidates and not placed else "",
+        "reason": readable(reading.reason),
     }
 
 

@@ -59,6 +59,7 @@ export const state = {
   ai: { enabled: false, reason: "Checking AI availability…", label: "AI" },
   undo: [],
   loaded: false,
+  inboxCount: 0,
 };
 
 // ------------------------------------------------------------------ API
@@ -332,12 +333,17 @@ export async function setStatuses(changes, { cascade = false, label = "Status ch
 
 // ------------------------------------------------------------------ undo
 export function pushUndo(label, run, extra = {}) {
-  state.undo.push({ label, run, ...extra });
+  const action = { label, run, ...extra };
+  state.undo.push(action);
   if (state.undo.length > 50) state.undo.shift();
   emit("undo-changed");
+  return action;
 }
-export async function undoLatest() {
-  const action = state.undo.pop();
+/** Undo the latest action, or one particular action (an Undo button on its message). */
+export async function undoLatest(wanted = null) {
+  if (wanted && !state.undo.includes(wanted)) { toast("Already undone"); return; }
+  const action = wanted || state.undo.at(-1);
+  state.undo = state.undo.filter((item) => item !== action);
   emit("undo-changed");
   if (!action) {
     toast("Nothing to undo");

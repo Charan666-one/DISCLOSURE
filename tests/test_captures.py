@@ -353,7 +353,56 @@ def test_timeline_separates_planned_from_completed_and_lists_things_once(client,
     assert seen == everything and len(set(seen)) == len(seen)
 
 
+def test_timeline_pages_do_not_skip_things_recorded_at_the_same_instant(client, gate):
+    capture(client, "Buy milk")
+    client.post("/api/journal", json={"project_id": gate["app"]["id"], "kind": "decision", "body": "Use SQLite"})
+    with main.connect() as connection:
+        moment = connection.execute("SELECT MAX(created_at) FROM events").fetchone()[0]
+        connection.execute("UPDATE events SET created_at = ?", (moment,))
+        connection.execute("UPDATE captures SET captured_at = ?", (moment,))
+        connection.execute("UPDATE journal_entries SET created_at = ?", (moment,))
+    everything = [item["id"] for item in client.get("/api/timeline?limit=200").json()["items"]]
+    assert len(everything) > 6
+    for limit in (1, 2, 5):
+        seen, before = [], None
+        while True:
+            page = client.get("/api/timeline", params={"limit": limit, **({"before": before} if before else {})}).json()
+            seen += [item["id"] for item in page["items"]]
+            before = page["next_before"]
+            if not before:
+                break
+        assert seen == everything
+    assert client.get("/api/timeline", params={"before": moment}).json()["items"] == []  # a bare time still works
+
+
 # ---------------------------------------------------------------- export / import
+def test_import_keeps_pending_suggestions_pointing_at_the_copies(client, gate):
+    capture(client, "I completed CPU scheduling")
+    capture(client, "Buy milk")
+    data = client.get("/api/export").json()
+    assert client.post("/api/import", json=data).json()["captures_imported"] == 0
+    with main.connect() as connection:
+        connection.execute("DELETE FROM captures")
+        originals = {row[0] for row in connection.execute("SELECT id FROM nodes")}
+    assert client.post("/api/import", json=data).json()["captures_imported"] == 2
+    entry = next(item for item in client.get("/api/captures").json()["items"] if "CPU" in item["text"])
+    assert entry["proposal"]["action"] == "complete_node"
+    assert entry["proposal"]["node"]["title"] == "CPU scheduling" and entry["proposal"]["node_id"] not in originals
+    assert apply(client, entry, action="complete_node", node_id=entry["proposal"]["node_id"]).status_code == 200
+
+    # A suggestion whose block is not in the file is dropped; exports without suggestions still import.
+    for item, lost in ((item, "CPU" in item["text"]) for item in data["captures"]):
+        item["id"] = f"{item['id'][:-1]}x"
+        if lost:
+            item["proposal"]["node_id"] = "not-in-this-file"
+        else:
+            del item["proposal"], item["ai_state"], item["ai_note"], item["context_project_id"]
+    assert client.post("/api/import", json=data).json()["captures_imported"] == 2
+    items = {item["id"]: item for item in client.get("/api/captures").json()["items"]}
+    copies = [items[item["id"]]["proposal"] for item in data["captures"]]
+    assert all(proposal is None or proposal["action"] == "none" for proposal in copies)
+
+
 def test_export_and_import_keep_entries_without_repeating_them(client, gate, tmp_path, monkeypatch):
     item = capture(client, "Complete CPU scheduling")["capture"]
     apply(client, item, action="link", node_id=gate["cpu"]["id"])

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { computeProgress } from "../frontend/v2/progress.mjs";
-import { connectorPath, intersects, layoutTree, visualType } from "../frontend/v2/tree-layout.mjs";
+import { connectorPath, intersects, layoutTree, neighbour, visualType } from "../frontend/v2/tree-layout.mjs";
 
 const n = (id, children = [], extra = {}) => ({ id, children, status: "not_started", priority: 3, progress_override: null, node_type: "task", ...extra });
 
@@ -13,23 +13,70 @@ function overlaps(positions) {
     for (let j = i + 1; j < items.length; j += 1) {
       const [, a] = items[i];
       const [, b] = items[j];
-      if (a.depth === b.depth && intersects(a, b)) return [items[i][0], items[j][0]];
+      if (intersects(a, b)) return [items[i][0], items[j][0]];
     }
   }
   return null;
 }
 
-test("layout places depth in columns and centres parents on children", () => {
-  const root = n("p", [n("a", [n("a1"), n("a2")]), n("b")], { node_type: "project" });
-  const { positions, edges, order } = layoutTree(root, { column: 300 });
-  assert.deepEqual(order, ["p", "a", "a1", "a2", "b"]);
-  assert.equal(edges.length, 4);
-  assert.equal(positions.get("a").x, 300);
-  assert.equal(positions.get("a1").x, 600);
-  const a = positions.get("a");
-  const centre = (positions.get("a1").y + positions.get("a1").h / 2 + positions.get("a2").y + positions.get("a2").h / 2) / 2;
-  assert.ok(Math.abs(a.y + a.h / 2 - centre) < 0.01);
-  assert.ok(positions.get("b").y > positions.get("a2").y);
+// p over two branches, each hanging in its own column.
+const sample = () => n("p", [
+  n("a", [n("a1", [n("a1x", [n("a1xx")])]), n("a2")]),
+  n("b", [n("b1", [n("b1x")]), n("b2")]),
+], { node_type: "project" });
+
+test("layout grows downwards: branches spread below the root, each branch hangs in a column", () => {
+  const { positions, edges, order } = layoutTree(sample());
+  const at = (id) => positions.get(id);
+  assert.deepEqual(order, ["p", "a", "a1", "a1x", "a1xx", "a2", "b", "b1", "b1x", "b2"]);
+  assert.equal(edges.length, 9);
+  for (const [parent, child] of edges) assert.ok(at(child).y >= at(parent).y + at(parent).h, `${child} is below ${parent}`);
+  assert.equal(at("a").y, at("b").y);
+  assert.ok(at("b").x > at("a").x);
+  const middle = (id) => at(id).x + at(id).w / 2;
+  assert.ok(Math.abs(middle("p") - (middle("a") + middle("b")) / 2) < 0.01, "the root is centred over its branches");
+  assert.equal(at("a").rail, undefined);
+  assert.ok(at("b1").x > at("b").x && at("b1x").x > at("b1").x && at("b2").x === at("b1").x);
+  assert.ok(at("b2").y > at("b1x").y);
+  assert.equal(overlaps(positions), null);
+});
+
+test("plain tasks beside a branch share a column instead of widening the tree", () => {
+  const tasks = Array.from({ length: 20 }, (_, i) => n(`t${i}`));
+  const { positions, width } = layoutTree(n("p", [n("deep", [n("d1")]), ...tasks], { node_type: "project" }));
+  assert.ok(width < 700);
+  assert.equal(positions.get("t0").x, positions.get("t19").x);
+  assert.equal(overlaps(positions), null);
+});
+
+test("a large project gets one column per phase", () => {
+  const phases = Array.from({ length: 8 }, (_, i) => n(`ph${i}`, Array.from({ length: 4 }, (_, j) => n(`m${i}${j}`, [n(`t${i}${j}`, [n(`s${i}${j}`)])]))));
+  const { positions, width } = layoutTree(n("p", phases, { node_type: "project" }));
+  assert.equal(new Set([...positions.values()].map((p) => p.column)).size, 9);
+  assert.ok(width < 2800);
+  assert.equal(overlaps(positions), null);
+});
+
+test("collapsing a branch does not rearrange its siblings", () => {
+  const open = layoutTree(sample());
+  const closed = layoutTree(sample(), { isCollapsed: (id) => id === "b1" });
+  assert.equal(closed.positions.get("b").rail, open.positions.get("b").rail);
+  assert.equal(closed.positions.get("b2").x, open.positions.get("b2").x);
+});
+
+test("arrow keys follow what is on screen", () => {
+  const layout = layoutTree(sample());
+  const go = (id, key) => neighbour(layout, id, `Arrow${key}`);
+  assert.equal(go("p", "Down"), "a");
+  assert.equal(go("a", "Right"), "b");
+  assert.equal(go("b", "Left"), "a");
+  assert.equal(go("b", "Down"), "b1");
+  assert.equal(go("b1x", "Down"), "b2");
+  assert.equal(go("b2", "Up"), "b1x");
+  assert.equal(go("b1", "Up"), "b");
+  assert.equal(go("b", "Up"), "p");
+  assert.equal(go("b2", "Down"), null);
+  assert.equal(go("p", "Up"), null);
 });
 
 test("layout never overlaps blocks of different heights in a column", () => {
@@ -69,12 +116,11 @@ test("visual types map legacy node types", () => {
   assert.equal(visualType({ node_type: "subtask" }, 3), "subtask");
 });
 
-test("connectors are orthogonal paths between edges", () => {
-  const path = connectorPath({ x: 0, y: 0, w: 100, h: 40 }, { x: 300, y: 100, w: 100, h: 40 });
-  assert.match(path, /^M100 20H/);
-  assert.match(path, /V/);
-  assert.match(path, /H300$/);
-  assert.equal(connectorPath({ x: 0, y: 0, w: 100, h: 40 }, { x: 300, y: 0, w: 100, h: 40 }), "M100 20H300");
+test("connectors run down from the parent into the child's top, or along a rail into its side", () => {
+  const parent = { x: 100, y: 0, w: 100, h: 40, stem: 112 };
+  assert.match(connectorPath(parent, { x: 300, y: 96, w: 100, h: 40 }), /^M150 40V.*H.*V96$/);
+  assert.equal(connectorPath(parent, { x: 100, y: 96, w: 100, h: 40 }), "M150 40V96");
+  assert.match(connectorPath(parent, { x: 128, y: 60, w: 100, h: 40, rail: 112 }), /^M112 40V70Q112 80 122 80H128$/);
 });
 
 test("progress matches the server's work-item and equal calculations", () => {

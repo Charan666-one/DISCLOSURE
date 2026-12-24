@@ -259,7 +259,7 @@ function toggleWorkspaceMode() {
 function applyTheme() {
   const dark = state.theme === "dark" || (state.theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0f1115" : "#f6f7f9");
+  $('meta[name="theme-color"]')?.setAttribute("content", dark ? "#0a2b31" : "#0d3b43");
   tree.scheduleRender();
 }
 
@@ -281,34 +281,21 @@ function moveSelection(key) {
   const id = state.selectedId;
   const item = node(id);
   if (!item) { tree.select(state.projectId); return; }
-  const order = state.workspaceMode === "outline" ? outlineOrder() : tree.visibleOrder();
-  const parent = parentId(id);
   if (state.workspaceMode === "outline" && (key === "ArrowUp" || key === "ArrowDown")) {
-    const index = order.indexOf(id);
-    const next = order[index + (key === "ArrowDown" ? 1 : -1)];
+    const order = outlineOrder();
+    const next = order[order.indexOf(id) + (key === "ArrowDown" ? 1 : -1)];
     if (next) tree.select(next, { center: false });
     views.renderOutline();
     $(`[data-row="${CSS.escape(state.selectedId)}"]`)?.scrollIntoView({ block: "nearest" });
     return;
   }
-  if (key === "ArrowRight") {
-    if (item.children.length && tree.isCollapsed(id)) tree.toggleCollapse(id, false);
-    else if (item.children.length) tree.select(item.children[0].id);
-  } else if (key === "ArrowLeft") {
-    if (item.children.length && !tree.isCollapsed(id)) tree.toggleCollapse(id, true);
-    else if (parent) tree.select(parent);
-  } else if (key === "ArrowDown" || key === "ArrowUp") {
-    const siblings = parent ? node(parent).children : [];
-    const index = siblings.indexOf(item);
-    const next = siblings[index + (key === "ArrowDown" ? 1 : -1)];
-    if (next) tree.select(next.id);
-    else {
-      // Jump to the visually adjacent block in the tree order.
-      const position = order.indexOf(id);
-      const target = order[position + (key === "ArrowDown" ? 1 : -1)];
-      if (target) tree.select(target);
-    }
+  if (state.workspaceMode === "outline") {
+    const parent = parentId(id);
+    if (key === "ArrowRight" && item.children.length) tree.select(item.children[0].id);
+    if (key === "ArrowLeft" && parent) tree.select(parent);
+    return;
   }
+  tree.moveSelection(key);
 }
 
 function outlineOrder() {

@@ -229,10 +229,6 @@ textarea { resize: vertical; }
 .w-50 { width: 50%; } .w-55 { width: 55%; } .w-60 { width: 60%; } .w-65 { width: 65%; } .w-70 { width: 70%; }
 .w-75 { width: 75%; } .w-80 { width: 80%; } .w-85 { width: 85%; } .w-90 { width: 90%; } .w-95 { width: 95%; } .w-100 { width: 100%; }
 
-/* ------------------------------------------------------------ login */
-.login-screen { min-height: 100%; background: #0d3b43; display: grid; place-items: center; padding: 24px; }
-.login-card { width: min(380px, 100%); background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 28px; box-shadow: var(--shadow); display: grid; gap: 8px; }
-.login-card h1 { margin-top: 10px; }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 750; letter-spacing: 0.14em; font-size: 12.5px; }
 .brand img { width: 22px; height: 22px; border-radius: 5px; }
 

@@ -355,3 +355,28 @@ test("captures still work when the browser refuses storage", async () => {
   online = true;
   assert.equal(await queue.flush(), 1);
 });
+
+// ---------------------------------------------------------------- sign-in hero
+import * as heroMath from "../frontend/v2/hero-math.mjs";
+import { CHAPTERS, ITEMS, LENS, sheet } from "../frontend/v2/hero-art.mjs";
+
+test("hero projection: unproject reverses project at every height and tilt", () => {
+  for (const t of [{ x: 0, y: 0 }, { x: 4.5, y: -5.5 }, { x: -4.5, y: 5.5 }]) {
+    for (const z of [0, 26, LENS.zL]) {
+      for (const [u, v] of [[8, 8], [892, 8], [8, 597], [892, 597], [450, 302]]) {
+        const [x, y] = heroMath.unproject(...heroMath.project(u, v, z, t), z, t);
+        assert.ok(Math.hypot(x - u, y - v) < 1e-6);
+      }
+    }
+  }
+});
+
+test("hero sheets: the hidden layer is the same drawing plus one group", () => {
+  assert.equal(ITEMS.length, CHAPTERS.length);
+  CHAPTERS.forEach((chapter, index) => {
+    const base = sheet(index).replace("</svg>", "");
+    const reveal = sheet(index, true);
+    assert.ok(reveal.startsWith(base) && reveal.slice(base.length).startsWith('<g class="hidden-layer">'));
+    assert.ok(chapter.hidden.length > 20, "the hidden layer is also available as text");
+  });
+});

@@ -8,19 +8,36 @@
     <title>DISCLOSURE</title>
     <link rel="icon" type="image/png" href="/static/disclosure-mark.png">
     <link rel="stylesheet" href="/static/v2/styles.css">
+    <link rel="stylesheet" href="/static/v2/hero.css">
     <script type="module" src="/static/v2/app.js"></script>
   </head>
   <body>
-    <section id="login-screen" class="login-screen hidden" aria-labelledby="login-title">
-      <form id="login-form" class="login-card">
-        <div class="brand"><img src="/static/disclosure-mark.png" alt=""><span>DISCLOSURE</span></div>
-        <h1 id="login-title">Your command centre.</h1>
-        <p class="muted">Sign in to continue to your projects.</p>
-        <label class="field-label" for="login-password">Password</label>
-        <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
-        <p id="login-error" class="error" role="alert" aria-live="polite"></p>
-        <button id="login-submit" class="button primary" type="submit">Sign in</button>
-      </form>
+    <section id="login-screen" class="hero hidden" aria-labelledby="login-title">
+      <div class="hero-background" aria-hidden="true"></div>
+      <div class="hero-frame">
+        <div class="hero-title">
+          <div class="brand"><img src="/static/disclosure-mark.png" alt=""><span>DISCLOSURE</span></div>
+          <h1 id="login-title">See what’s under the plan</h1>
+        </div>
+        <form id="login-form" class="hero-form">
+          <p>Sign in to continue to your projects.</p>
+          <label class="field-label" for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+          <p id="login-error" class="error" role="alert" aria-live="polite"></p>
+          <button id="login-submit" class="button primary" type="submit">Sign in</button>
+        </form>
+        <div class="hero-flight"></div>
+        <div id="hero-copy" class="hero-copy" aria-live="polite">
+          <h2></h2>
+          <p data-hero-text></p>
+          <p data-hero-hidden class="sr-only"></p>
+        </div>
+        <div class="hero-controls">
+          <button type="button" class="button" data-hero="previous">Previous</button>
+          <button type="button" class="button" data-hero="next">Next</button>
+          <span id="hero-sheet"></span>
+        </div>
+      </div>
     </section>
 
     <div id="app" class="app hidden">

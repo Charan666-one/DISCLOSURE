@@ -9,6 +9,7 @@ import * as views from "./views.js";
 import * as dialogs from "./dialogs.js";
 import * as capture from "./capture.js";
 import * as inboxView from "./inbox.js";
+import * as hero from "./hero.js";
 
 const VIEWS = ["workspace", "today", "week", "journal", "inbox"];
 // Phones open the checklist (easier to tap) unless the user already picked a mode.
@@ -35,14 +36,17 @@ function showLogin(message = "") {
   $("#capture-fab").classList.add("hidden");
   $("#capture-dialog").close();
   $("#login-screen").classList.remove("hidden");
+  hero.mount($("#login-screen"));
   $("#login-error").textContent = message;
   state.roots = [];
   state.loaded = false;
-  $("#login-password").focus();
+  // On touch screens focusing would open the keyboard over the page.
+  if (matchMedia("(pointer: fine)").matches) $("#login-password").focus({ preventScroll: true });
 }
 
 async function showApp() {
   $("#login-screen").classList.add("hidden");
+  hero.unmount();
   $("#app").classList.remove("hidden");
   $("#capture-fab").classList.remove("hidden");
   loadAiStatus();
